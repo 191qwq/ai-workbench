@@ -1,17 +1,18 @@
 # AI 群工作台
 
+中文 | [English](README.en.md)
+
 一个桌面端 AI 群聊工作台：你是群主，群友是 AI。你发一句话，群管家把它拆成工作流，派给各个 AI 执行，产物自动落到本地文件夹。
 
 ## 启动
 
-**最简单：双击 `<project-dir>\qi-workbench.exe`**，不用敲任何命令。
+**最简单：双击 `qi-workbench.exe`**，不用敲任何命令。exe 可从 [Releases](https://github.com/191qwq/ai-workbench/releases) 下载。
 
-绿色版首次启动会解压到临时目录（几秒），窗口随后弹出。会话数据和产物固定存在 `<project-dir>\sessions`，跟 exe 放在哪无关；API Key 仍在 `AppData\Roaming\qi-workbench\config.json`，已填的不用重填。
+绿色版首次启动会解压到临时目录（几秒），窗口随后弹出。会话数据和产物固定存在 `<项目目录>\sessions`，跟 exe 放在哪无关；API Key 仍在 `AppData\Roaming\qi-workbench\config.json`，已填的不用重填。
 
 开发模式（要改代码时才用）：
 
 ```bash
-cd <project-dir>
 npm install
 npm run dev
 ```
@@ -53,7 +54,7 @@ API Key 只存在本机 `C:\Users\你的用户名\AppData\Roaming\qi-workbench\c
 每次会话自动建文件夹：
 
 ```
-<project-dir>\sessions\<会话ID>\
+<项目目录>\sessions\<会话ID>\
 ├── artifacts\      产物文件（AI 生成的东西都在这）
 ├── shared\         共享资源库，全员可读
 └── private\<AI>\   每个 AI 的私有工作区
@@ -82,4 +83,8 @@ Electron + Vue 3 + TypeScript + electron-vite。AI 调用走 OpenAI 兼容接口
 - `npm run dev` 开发启动
 - `npm run build` 生产构建
 - `npm run typecheck` 类型检查
-- `npm run dist` 重新打包 exe（约 2 分钟；打包脚本已用本地 Electron + 国内镜像，避免 GitHub 下载卡住）
+- `npm run dist` 重新打包 exe（约 2 分钟）
+
+## 许可证
+
+[MIT](LICENSE)

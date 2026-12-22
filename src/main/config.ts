@@ -54,13 +54,20 @@ export function saveConfig(cfg: AppConfig): void {
 }
 
 /**
- * 项目根：开发态用 cwd，打包态固定到用户指定的数据根目录。
- * 绿色版会解压到临时目录，不能用 exe 所在目录，否则历史会话会丢失。
+ * 数据根目录（会话、产物都放这里）：
+ * 1. 环境变量 QI_DATA_DIR —— 用户可显式指定，优先级最高
+ * 2. 开发态用当前工作目录
+ * 3. 绿色版 portable 用 PORTABLE_EXECUTABLE_DIR —— electron-builder 会把它设为原始 exe 所在目录，
+ *    这样数据始终跟着 exe 走，即使 exe 被解压到临时目录运行也不会丢
+ * 4. 兜底用 exe 所在目录
  */
-const DATA_ROOT = '<project-dir>'
-
 export function projectRoot(): string {
-  return app.isPackaged ? DATA_ROOT : process.cwd()
+  const envDir = process.env.QI_DATA_DIR
+  if (envDir && envDir.trim()) return resolve(envDir.trim())
+  if (!app.isPackaged) return process.cwd()
+  const portableDir = process.env.PORTABLE_EXECUTABLE_DIR
+  if (portableDir && portableDir.trim()) return resolve(portableDir.trim())
+  return resolve(app.getPath('exe'), '..')
 }
 
 export function sessionsRoot(cfg: AppConfig): string {

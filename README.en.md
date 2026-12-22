@@ -8,7 +8,7 @@ A desktop AI group-chat workbench: you are the group owner, and the group member
 
 **Easiest: double-click `qi-workbench.exe`** — no commands needed. Download the latest exe from [Releases](https://github.com/191qwq/ai-workbench/releases).
 
-The portable build extracts to a temp folder on first launch (a few seconds), then the window appears. Session data and outputs are always stored in `<project-dir>\sessions`, regardless of where the exe is placed; your API keys stay in `%APPDATA%\qi-workbench\config.json`, so they are preserved across updates.
+The portable build extracts to a temp folder on first launch (a few seconds), then the window appears. Session data and outputs are stored in `sessions\` **next to the exe** (they follow the exe wherever you put it); to use a different location, set the `QI_DATA_DIR` environment variable. Your API keys stay in `%APPDATA%\qi-workbench\config.json`, so they are preserved across updates.
 
 For development (only when editing the code):
 
@@ -54,11 +54,13 @@ API keys are stored only on your machine in `C:\Users\<you>\AppData\Roaming\qi-w
 Each session automatically creates a folder:
 
 ```
-<project-dir>\sessions\<session-id>\
+<exe-dir>\sessions\<session-id>\
 ├── artifacts\       output files (everything the AIs generate)
 ├── shared\          shared resource library, readable by all
 └── private\<AI>\    private workspace per AI
 ```
+
+> The data root defaults to the exe's directory and can be overridden with the `QI_DATA_DIR` environment variable.
 
 Click an artifact name in the right panel to open the file, or 📁 to open the artifacts folder.
 

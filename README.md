@@ -8,7 +8,7 @@
 
 **最简单：双击 `qi-workbench.exe`**，不用敲任何命令。exe 可从 [Releases](https://github.com/191qwq/ai-workbench/releases) 下载。
 
-绿色版首次启动会解压到临时目录（几秒），窗口随后弹出。会话数据和产物固定存在 `<项目目录>\sessions`，跟 exe 放在哪无关；API Key 仍在 `AppData\Roaming\qi-workbench\config.json`，已填的不用重填。
+绿色版首次启动会解压到临时目录（几秒），窗口随后弹出。会话数据和产物存在 **exe 所在目录的 `sessions\`**（跟着 exe 走）；想改位置，可设环境变量 `QI_DATA_DIR` 指向任意目录。API Key 仍在 `AppData\Roaming\qi-workbench\config.json`，已填的不用重填。
 
 开发模式（要改代码时才用）：
 
@@ -54,11 +54,13 @@ API Key 只存在本机 `C:\Users\你的用户名\AppData\Roaming\qi-workbench\c
 每次会话自动建文件夹：
 
 ```
-<项目目录>\sessions\<会话ID>\
+<exe 所在目录>\sessions\<会话ID>\
 ├── artifacts\      产物文件（AI 生成的东西都在这）
 ├── shared\         共享资源库，全员可读
 └── private\<AI>\   每个 AI 的私有工作区
 ```
+
+> 数据根目录默认跟随 exe 所在目录，可通过环境变量 `QI_DATA_DIR` 自定义。
 
 右侧面板点产物名可直接打开文件，点 📁 打开产物文件夹。
 

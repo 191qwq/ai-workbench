@@ -1,0 +1,762 @@
+import { BrowserWindow } from 'electron'
+import { writeFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync } from 'fs'
+import { join, dirname, extname } from 'path'
+import type { AppConfig, Agent, Message, Workflow, WorkflowTask, TaskStatus } from '../shared/types'
+import { OWNER_ID } from '../shared/types'
+import { chat, chatJSON, isAbortError, type ChatMessage } from './ai'
+import { getProvider, getAgent, getManager } from './config'
+import {
+  artifactsDir,
+  sharedDir,
+  privateDir,
+  appendMessage,
+  saveWorkflows,
+  listArtifacts,
+  loadSession,
+  makeId,
+  safeName
+} from './session'
+
+let win: BrowserWindow | null = null
+const running = new Set<string>()
+/** 每个会话当前的生成控制器，用于随时终止 */
+const controllers = new Map<string, AbortController>()
+/** 等待群主确认需求的会话：记录原始目标 */
+const pendingClarify = new Map<string, string>()
+
+export function initWorkflow(window: BrowserWindow): void {
+  win = window
+}
+
+function emit(channel: string, payload: unknown): void {
+  win?.webContents.send(channel, payload)
+}
+
+function genState(sessionId: string, active: boolean): void {
+  emit('gen:state', { sessionId, active })
+}
+
+/** 开始一轮生成：创建可终止的控制器 */
+function beginGen(sessionId: string): AbortController {
+  controllers.get(sessionId)?.abort()
+  const controller = new AbortController()
+  controllers.set(sessionId, controller)
+  genState(sessionId, true)
+  return controller
+}
+
+function endGen(sessionId: string, controller: AbortController): void {
+  if (controllers.get(sessionId) === controller) {
+    controllers.delete(sessionId)
+    genState(sessionId, false)
+  }
+}
+
+/** 用户点击停止：终止当前会话所有进行中的 AI 调用与后续任务 */
+export function abortSession(cfg: AppConfig, sessionId: string): void {
+  const controller = controllers.get(sessionId)
+  if (controller) {
+    controller.abort()
+    controllers.delete(sessionId)
+    genState(sessionId, false)
+  }
+  // 把进行中的任务标记为已跳过
+  const workflows = loadWorkflows(cfg, sessionId)
+  let changed = false
+  for (const wf of workflows) {
+    for (const t of wf.tasks) {
+      if (t.status === 'running') {
+        t.status = 'skipped'
+        t.result = '已由群主终止'
+        t.finishedAt = Date.now()
+        changed = true
+        emit('task:update', { sessionId, taskId: t.id, patch: { status: 'skipped', result: '已由群主终止', finishedAt: t.finishedAt } })
+      }
+    }
+    if (wf.status === 'running') {
+      wf.status = 'done'
+      changed = true
+      emit('workflow:update', { sessionId, workflowId: wf.id, status: 'done' })
+    }
+  }
+  if (changed) saveWorkflows(cfg, sessionId, workflows)
+  pendingClarify.delete(sessionId)
+  for (const a of cfg.agents) setAgentStatus(a.id, 'idle')
+  systemMessage(cfg, sessionId, '已终止本次生成')
+}
+
+function log(text: string, level: 'info' | 'warn' | 'error' = 'info'): void {
+  emit('log', { level, text })
+}
+
+function pushMessage(cfg: AppConfig, msg: Message): void {
+  appendMessage(cfg, msg.sessionId, msg)
+  emit('message:new', msg)
+}
+
+function pushTask(cfg: AppConfig, sessionId: string, taskId: string, patch: Partial<WorkflowTask>): void {
+  emit('task:update', { sessionId, taskId, patch })
+  emit('workflow:update', { sessionId, workflowId: '', status: 'running' })
+}
+
+function setAgentStatus(agentId: string, status: 'idle' | 'busy' | 'error'): void {
+  emit('agent:status', { agentId, status })
+}
+
+/** 系统消息 */
+function systemMessage(cfg: AppConfig, sessionId: string, content: string): void {
+  pushMessage(cfg, {
+    id: makeId('msg'),
+    sessionId,
+    senderId: 'system',
+    senderName: '系统',
+    avatar: '·',
+    content,
+    kind: 'system',
+    mentions: [],
+    timestamp: Date.now()
+  })
+}
+
+/** 群主发消息入口：@了管家或指定模式则触发工作流 */
+export async function handleOwnerMessage(
+  cfg: AppConfig,
+  sessionId: string,
+  content: string,
+  mentions: string[],
+  mode: 'manager' | 'direct'
+): Promise<void> {
+  pushMessage(cfg, {
+    id: makeId('msg'),
+    sessionId,
+    senderId: OWNER_ID,
+    senderName: '你',
+    avatar: '👤',
+    content,
+    kind: 'text',
+    mentions,
+    timestamp: Date.now()
+  })
+
+  if (mode === 'direct') {
+    // 直接指派给被 @ 的 AI
+    const targetId = mentions.find((id) => getAgent(cfg, id))
+    const target = targetId ? getAgent(cfg, targetId) : undefined
+    if (target) {
+      const controller = beginGen(sessionId)
+      try {
+        await runDirectTask(cfg, sessionId, content, target, controller.signal)
+      } finally {
+        endGen(sessionId, controller)
+      }
+    } else {
+      systemMessage(cfg, sessionId, '请 @ 一位 AI 来指派任务')
+    }
+    return
+  }
+
+  // 若上一轮管家已询问需求，这条消息视为群主的回答，合并后正式拆解执行
+  const askedGoal = pendingClarify.get(sessionId)
+  if (askedGoal !== undefined) {
+    pendingClarify.delete(sessionId)
+    const mergedGoal = `${askedGoal}\n\n群主补充要求：${content}`
+    const controller = beginGen(sessionId)
+    try {
+      await planWorkflow(cfg, sessionId, mergedGoal, controller.signal)
+    } finally {
+      endGen(sessionId, controller)
+    }
+    return
+  }
+
+  // 做事之前先单独询问群主大致需要什么样子，不直接开干
+  await clarifyGoal(cfg, sessionId, content)
+}
+
+/**
+ * 管家在动手前先单独询问群主需求。
+ * 由管家 AI 结合目标生成一条简短的确认问题；失败则降级为固定问法。
+ */
+async function clarifyGoal(cfg: AppConfig, sessionId: string, goal: string): Promise<void> {
+  const manager = getManager(cfg)
+  if (!manager) {
+    systemMessage(cfg, sessionId, '没有可用的群管家，请在设置里指定')
+    return
+  }
+  const provider = getProvider(cfg, manager.providerId)
+  if (!provider) {
+    systemMessage(cfg, sessionId, `管家 [${manager.name}] 的 API 未配置`)
+    return
+  }
+
+  const controller = beginGen(sessionId)
+  setAgentStatus(manager.id, 'busy')
+  systemMessage(cfg, sessionId, `${manager.name} 正在确认需求…`)
+
+  const fallback = `收到～动手前想先跟你确认一下：关于「${goal.slice(0, 60)}」，你大致想要什么样子？比如做成什么形式、需要哪些内容或产物、有没有特别的要求。回一句我就安排大家开工。`
+
+  let question = fallback
+  try {
+    const reply = await chat(
+      provider,
+      [
+        {
+          role: 'system',
+          content: `你是群聊里的 AI 群管家。群主刚说了一句话，你要在安排大家动手之前，先单独向群主确认需求。
+要求：
+- 用简短、自然的群聊口吻，只问 1-3 个最关键的问题，把「大致想要什么样子、什么形式、需要什么产物/风格」问清楚。
+- 不要自作主张假设要写代码或生成文件，不要替群主做决定。
+- 不要拆解任务、不要列步骤、不要带任务卡片，只发一条确认消息。
+- 不超过 120 字。`
+        },
+        { role: 'user', content: `群主说：${goal}` }
+      ],
+      { temperature: 0.5, maxTokens: 220, signal: controller.signal }
+    )
+    if (reply.trim()) question = reply.trim()
+  } catch (e) {
+    if (!isAbortError(e, controller.signal)) {
+      log(`clarifyGoal 降级为默认问法：${e instanceof Error ? e.message : String(e)}`, 'warn')
+    } else {
+      endGen(sessionId, controller)
+      setAgentStatus(manager.id, 'idle')
+      return
+    }
+  }
+
+  if (controller.signal.aborted) {
+    endGen(sessionId, controller)
+    setAgentStatus(manager.id, 'idle')
+    return
+  }
+
+  pendingClarify.set(sessionId, goal)
+  pushMessage(cfg, {
+    id: makeId('msg'),
+    sessionId,
+    senderId: manager.id,
+    senderName: manager.name,
+    avatar: manager.avatar,
+    content: question,
+    kind: 'text',
+    mentions: [OWNER_ID],
+    timestamp: Date.now()
+  })
+  setAgentStatus(manager.id, 'idle')
+  endGen(sessionId, controller)
+}
+
+/** 群管家拆解任务 → 生成工作流 */
+async function planWorkflow(cfg: AppConfig, sessionId: string, goal: string, signal?: AbortSignal): Promise<void> {
+  const manager = getManager(cfg)
+  if (!manager) {
+    systemMessage(cfg, sessionId, '没有可用的群管家，请在设置里指定')
+    return
+  }
+  const provider = getProvider(cfg, manager.providerId)
+  if (!provider) {
+    systemMessage(cfg, sessionId, `管家 [${manager.name}] 的 API 未配置`)
+    return
+  }
+
+  systemMessage(cfg, sessionId, `${manager.name} 正在拆解任务…`)
+  setAgentStatus(manager.id, 'busy')
+
+  const availableAgents = cfg.agents.filter((a) => !a.isManager)
+  const agentList = availableAgents
+    .map((a) => `- ${a.id} | ${a.name}：${a.role}`)
+    .join('\n')
+
+  const systemPrompt = `你是群聊里的 AI 群管家。你的职责是把群主的目标拆解成可执行的工作流，然后指派给合适的 AI 成员。
+你只负责调度，不亲自写产物。
+
+可用的 AI 成员：
+${agentList || '- （暂无成员，可创建通用任务）'}
+
+首要判断：群主要的是「纯对话」还是「产出文件」？
+- 纯对话：打招呼、问好、闲聊、自我介绍、发表观点、讨论、简单问答、只要一段文字等。这类任务一律 chatOnly=true、outputHint 留空，绝对不要生成代码、文档、测试用例或任何文件。
+- 产出文件：明确要求写/生成/制作某个文件、代码、页面、报告、清单等。这类才 chatOnly=false 并填 outputHint。
+- 宁可少生成文件，也不要把聊天脑补成工程任务。
+
+规则：
+1. 严格按群主确认后的真实意图拆解，绝对不要自作主张脑补成写代码/测试/审核/整理规格文档等工程任务。
+2. 群主说「你们几个 / 大家 / 各自 / 都来」时，要拆成多个任务，分别指派给不同的 AI 成员，让它们各自发言或分工，不要只派给一个人。
+3. 每个任务要具体、可执行，instruction 写清楚给执行 AI 的具体要求；纯对话任务的 instruction 要明确「只用自然口吻在群里说话，不要产出任何文件或代码」。
+4. 任务之间用 dependsOn 表达依赖（填任务 id），无依赖填空数组。
+5. assigneeId 必须是上面的成员 id 之一；如果没有合适成员，用第一个成员 id。
+6. outputHint 是期望的产物文件名（含扩展名），只有 chatOnly=false 且确实要写文件时才填，纯对话必须留空。
+7. 任务数量控制在 1-6 个。
+8. 输出严格的 JSON，不要包裹在代码块里，格式：
+{"goal":"目标概述","tasks":[{"id":"t1","title":"短标题","assigneeId":"成员id","dependsOn":[],"instruction":"具体要求","chatOnly":true,"outputHint":""}]}`
+
+  try {
+    const result = await chatJSON<{ goal?: string; tasks?: Array<Record<string, unknown>> }>(
+      provider,
+      [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: `群主的目标：${goal}` }
+      ],
+      { temperature: 0.3, signal }
+    )
+
+    const tasks: WorkflowTask[] = (result.tasks ?? []).map((t, i) => {
+      const outputHint = typeof t['outputHint'] === 'string' ? t['outputHint'].trim() : ''
+      const chatOnly = t['chatOnly'] === true || (t['chatOnly'] !== false && !outputHint)
+      return {
+        id: typeof t['id'] === 'string' ? t['id'] : `t${i + 1}`,
+        title: String(t['title'] ?? `任务 ${i + 1}`),
+        assigneeId: typeof t['assigneeId'] === 'string' ? t['assigneeId'] : 'coder',
+        deps: Array.isArray(t['dependsOn']) ? (t['dependsOn'] as unknown[]).map(String) : [],
+        status: 'pending' as TaskStatus,
+        instruction: String(t['instruction'] ?? goal),
+        chatOnly,
+        outputHint: chatOnly ? undefined : (outputHint || undefined),
+        artifacts: []
+      }
+    })
+
+    if (!tasks.length) throw new Error('管家没有拆解出任何任务')
+
+    const workflow: Workflow = {
+      id: makeId('wf'),
+      sessionId,
+      goal: result.goal ?? goal,
+      tasks,
+      status: 'running',
+      createdAt: Date.now()
+    }
+
+    const workflows = loadWorkflows(cfg, sessionId)
+    workflows.unshift(workflow)
+    saveWorkflows(cfg, sessionId, workflows)
+    emit('workflow:new', workflow)
+
+    // 管家在群里发任务卡片
+    const lines = tasks.map((t, i) => {
+      const who = getAgent(cfg, t.assigneeId)?.name ?? t.assigneeId
+      return `${i + 1}. ${t.title} → @${who}${t.deps.length ? `（依赖 ${t.deps.join(',')}）` : ''}`
+    })
+    pushMessage(cfg, {
+      id: makeId('msg'),
+      sessionId,
+      senderId: manager.id,
+      senderName: manager.name,
+      avatar: manager.avatar,
+      content: `收到，拆成 ${tasks.length} 步：\n${lines.join('\n')}`,
+      kind: 'taskcard',
+      mentions: tasks.map((t) => t.assigneeId),
+      timestamp: Date.now(),
+      taskId: workflow.id
+    })
+
+    setAgentStatus(manager.id, 'idle')
+    if (!signal?.aborted) {
+      await executeWorkflow(cfg, sessionId, workflow.id, signal)
+    }
+  } catch (e) {
+    setAgentStatus(manager.id, 'error')
+    if (!isAbortError(e, signal)) {
+      const msg = e instanceof Error ? e.message : String(e)
+      systemMessage(cfg, sessionId, `管家拆解失败：${msg}`)
+      log(`planWorkflow error: ${msg}`, 'error')
+    }
+  }
+}
+
+function loadWorkflows(cfg: AppConfig, sessionId: string): Workflow[] {
+  return loadSession(cfg, sessionId)?.workflows ?? []
+}
+
+/** 按顺序执行工作流（拓扑递推，每轮跑所有依赖已完成的 pending 任务） */
+export async function executeWorkflow(
+  cfg: AppConfig,
+  sessionId: string,
+  workflowId: string,
+  signal?: AbortSignal
+): Promise<void> {
+  const key = `${sessionId}:${workflowId}`
+  if (running.has(key)) return
+  running.add(key)
+
+  try {
+    const workflows = loadWorkflows(cfg, sessionId)
+    const wf = workflows.find((w) => w.id === workflowId)
+    if (!wf) return
+
+    while (true) {
+      if (signal?.aborted) return
+      const current = loadWorkflows(cfg, sessionId).find((w) => w.id === workflowId)
+      if (!current) break
+      const ready = current.tasks.filter(
+        (t) => t.status === 'pending' && t.deps.every((d) => {
+          const dep = current.tasks.find((x) => x.id === d)
+          return !dep || dep.status === 'done' || dep.status === 'skipped'
+        })
+      )
+      if (!ready.length) break
+
+      await Promise.all(ready.map((t) => runTask(cfg, sessionId, workflowId, t.id, signal)))
+    }
+
+    if (signal?.aborted) return
+    const final = loadWorkflows(cfg, sessionId).find((w) => w.id === workflowId)
+    if (final) {
+      const allDone = final.tasks.every((t) => t.status === 'done' || t.status === 'skipped' || t.status === 'error')
+      const status = allDone ? 'done' : 'error'
+      final.status = status
+      const workflows = loadWorkflows(cfg, sessionId)
+      const idx = workflows.findIndex((w) => w.id === workflowId)
+      if (idx >= 0) workflows[idx] = final
+      saveWorkflows(cfg, sessionId, workflows)
+      emit('workflow:update', { sessionId, workflowId, status })
+      const cards = status === 'done'
+        ? collectArtifactCards(cfg, sessionId, final.tasks.flatMap((t) => t.artifacts))
+        : []
+      systemMessage(
+        cfg,
+        sessionId,
+        status !== 'done' ? '部分任务未完成，请查看工作流'
+          : cards.length ? '任务全部完成，产物已落盘'
+          : '本轮对话完成'
+      )
+      if (status === 'done' && cards.length) pushArtifactCards(cfg, sessionId, cards)
+    }
+  } finally {
+    running.delete(key)
+  }
+}
+
+/** 收集本次工作流产物及其字节大小，用于对话末尾的卡片展示 */
+function collectArtifactCards(
+  cfg: AppConfig,
+  sessionId: string,
+  names: string[]
+): Array<{ name: string; size: number }> {
+  const dir = artifactsDir(cfg, sessionId)
+  const seen = new Set<string>()
+  const out: Array<{ name: string; size: number }> = []
+  for (const name of names) {
+    if (seen.has(name)) continue
+    seen.add(name)
+    try {
+      const full = join(dir, name)
+      if (!full.startsWith(dir)) continue
+      out.push({ name, size: statSync(full).size })
+    } catch {
+      out.push({ name, size: 0 })
+    }
+  }
+  return out
+}
+
+/** 对话结束时以文件卡片形式展示产物 */
+function pushArtifactCards(
+  cfg: AppConfig,
+  sessionId: string,
+  cards: Array<{ name: string; size: number }>
+): void {
+  pushMessage(cfg, {
+    id: makeId('msg'),
+    sessionId,
+    senderId: 'system',
+    senderName: '产物汇总',
+    avatar: '📦',
+    content: `本次共生成 ${cards.length} 个产物`,
+    kind: 'artifact',
+    mentions: [],
+    timestamp: Date.now(),
+    artifactCards: cards
+  })
+}
+
+/** 执行单个任务：组装上下文 → 调 AI → 解析产物 → 落盘 → 群里播报 */
+async function runTask(
+  cfg: AppConfig,
+  sessionId: string,
+  workflowId: string,
+  taskId: string,
+  signal?: AbortSignal
+): Promise<void> {
+  const workflows = loadWorkflows(cfg, sessionId)
+  const wf = workflows.find((w) => w.id === workflowId)
+  const task = wf?.tasks.find((t) => t.id === taskId)
+  if (!wf || !task) return
+
+  const agent = getAgent(cfg, task.assigneeId)
+  if (!agent) {
+    patchTask(cfg, sessionId, workflowId, taskId, { status: 'error', result: '执行者不存在' })
+    return
+  }
+  const provider = getProvider(cfg, agent.providerId)
+  if (!provider) {
+    patchTask(cfg, sessionId, workflowId, taskId, { status: 'error', result: `${agent.name} 的 API 未配置` })
+    setAgentStatus(agent.id, 'error')
+    return
+  }
+
+  patchTask(cfg, sessionId, workflowId, taskId, { status: 'running', startedAt: Date.now() })
+  setAgentStatus(agent.id, 'busy')
+
+  const messages: ChatMessage[] = [
+    { role: 'system', content: buildWorkerSystemPrompt(cfg, sessionId, agent, !!task.chatOnly) },
+    { role: 'user', content: buildTaskPrompt(cfg, sessionId, wf, task) }
+  ]
+
+  try {
+    if (signal?.aborted) return
+    const reply = await chat(provider, messages, { temperature: 0.7, signal })
+    const parsed = parseArtifacts(reply)
+    const text = parsed.text
+    const files = task.chatOnly ? [] : parsed.files
+
+    // 写产物到 artifacts 目录
+    const written: string[] = []
+    for (const f of files) {
+      const name = safeName(f.name)
+      const full = join(artifactsDir(cfg, sessionId), name)
+      mkdirSync(dirname(full), { recursive: true })
+      writeFileSync(full, f.content, 'utf-8')
+      written.push(name)
+    }
+
+    patchTask(cfg, sessionId, workflowId, taskId, {
+      status: 'done',
+      result: text,
+      artifacts: written,
+      finishedAt: Date.now()
+    })
+    setAgentStatus(agent.id, 'idle')
+
+    pushMessage(cfg, {
+      id: makeId('msg'),
+      sessionId,
+      senderId: agent.id,
+      senderName: agent.name,
+      avatar: agent.avatar,
+      content: text || '（无文字说明，产物已生成）',
+      kind: 'text',
+      mentions: [],
+      timestamp: Date.now(),
+      taskId
+    })
+
+    if (written.length) {
+      pushMessage(cfg, {
+        id: makeId('msg'),
+        sessionId,
+        senderId: agent.id,
+        senderName: agent.name,
+        avatar: agent.avatar,
+        content: `产物已落盘：${written.join('、')}`,
+        kind: 'artifact',
+        mentions: [],
+        timestamp: Date.now(),
+        taskId
+      })
+    }
+  } catch (e) {
+    if (isAbortError(e, signal)) {
+      patchTask(cfg, sessionId, workflowId, taskId, { status: 'skipped', result: '已由群主终止', finishedAt: Date.now() })
+      return
+    }
+    const msg = e instanceof Error ? e.message : String(e)
+    patchTask(cfg, sessionId, workflowId, taskId, { status: 'error', result: msg, finishedAt: Date.now() })
+    setAgentStatus(agent.id, 'error')
+    systemMessage(cfg, sessionId, `${agent.name} 执行失败：${msg}`)
+    log(`runTask ${taskId} error: ${msg}`, 'error')
+  }
+}
+
+function patchTask(
+  cfg: AppConfig,
+  sessionId: string,
+  workflowId: string,
+  taskId: string,
+  patch: Partial<WorkflowTask>
+): void {
+  const workflows = loadWorkflows(cfg, sessionId)
+  const wf = workflows.find((w) => w.id === workflowId)
+  const task = wf?.tasks.find((t) => t.id === taskId)
+  if (!wf || !task) return
+  Object.assign(task, patch)
+  saveWorkflows(cfg, sessionId, workflows)
+  pushTask(cfg, sessionId, taskId, patch)
+}
+
+function buildWorkerSystemPrompt(cfg: AppConfig, sessionId: string, agent: Agent, chatOnly: boolean): string {
+  // 纯对话任务：不注入产物协议与资源库，避免模型把「打招呼」脑补成写代码/生成文件
+  if (chatOnly) {
+    return `你是群聊里的 AI 成员「${agent.name}」（背景设定：${agent.role}）。
+
+现在这是一次纯群聊互动，不是产出文件的任务，也不需要套用岗位背景去交付任何规格、代码或文档。
+规则：
+- 直接用自然、简短的口吻在群里回复，像真人聊天一样。
+- 严禁生成任何文件、代码、文档、测试用例或规格说明。
+- 严禁输出 <<<FILE:...>>> 或 <<<END>>> 这类标记。
+- 不要声称"文件已整理完毕""接下来发送到群聊"之类的话，你只是在群里说话。
+- 严格按本次指令的内容回复，不要擅自扩大范围。`
+  }
+
+  const artifacts = listArtifacts(cfg, sessionId)
+  const shared = listDirFiles(sharedDir(cfg, sessionId))
+  const priv = listDirFiles(privateDir(cfg, sessionId, agent.id))
+  return `你是群聊里的 AI 成员「${agent.name}」。
+你的职责：${agent.role}
+
+你在群里发言，同时可以产出文件。要写文件时，用下面的格式输出（每个文件一段）：
+
+<<<FILE:文件名.ext>>>
+文件内容
+<<<END>>>
+
+规则：
+- 文件名必须是安全的英文/拼音文件名，含扩展名，如 report.md、login.html。
+- 可以有多个文件段落；不需要写文件时就不写这些标记。
+- 在文件段落之外，用简短文字向群里说明你做了什么（这段文字会显示成群消息）。
+- 不要声称写了文件却不给标记；要写就必须给完整内容。
+- 认真完成指令，产物要能直接用。
+
+当前共享资源库文件：${shared.length ? shared.join('、') : '（空）'}
+你的私有库文件：${priv.length ? priv.join('、') : '（空）'}
+已有产物：${artifacts.length ? artifacts.join('、') : '（空）'}`
+}
+
+function buildTaskPrompt(cfg: AppConfig, sessionId: string, wf: Workflow, task: WorkflowTask): string {
+  const deps = task.deps
+    .map((d) => {
+      const dep = wf.tasks.find((t) => t.id === d)
+      if (!dep) return ''
+      const files = dep.artifacts.length
+        ? `\n产物文件：${dep.artifacts.map((a) => `${a}（内容：${safeReadArtifact(cfg, sessionId, a).slice(0, 4000)}）`).join('\n')}`
+        : ''
+      return `【前置任务：${dep.title}】\n${dep.result ?? ''}${files}`
+    })
+    .filter(Boolean)
+    .join('\n\n')
+
+  const tail = task.chatOnly
+    ? '请直接在群里用简短文字回复，不要生成任何文件或代码。'
+    : '请开始工作，完成后按格式给出产物。'
+
+  return `## 本次任务：${task.title}
+
+## 具体要求
+${task.instruction}
+
+${task.outputHint ? `## 期望产物文件名\n${task.outputHint}\n` : ''}
+
+${deps ? `## 其他 AI 已经完成的工作（供你参考/衔接）\n${deps}` : ''}
+
+${tail}`
+}
+
+function safeReadArtifact(cfg: AppConfig, sessionId: string, rel: string): string {
+  try {
+    const full = join(artifactsDir(cfg, sessionId), rel)
+    if (!full.startsWith(artifactsDir(cfg, sessionId))) return ''
+    return readFileSync(full, 'utf-8')
+  } catch {
+    return ''
+  }
+}
+
+interface ParsedFile { name: string; content: string }
+
+function parseArtifacts(reply: string): { text: string; files: ParsedFile[] } {
+  const files: ParsedFile[] = []
+  const re = /<<<FILE:([^\n>]+)>>>\s*([\s\S]*?)\s*<<<END>>>/g
+  let m: RegExpExecArray | null
+  let text = reply
+  while ((m = re.exec(reply)) !== null) {
+    files.push({ name: m[1]!.trim(), content: m[2]! })
+  }
+  text = reply.replace(re, '').trim()
+  return { text, files }
+}
+
+function listDirFiles(dir: string): string[] {
+  if (!existsSync(dir)) return []
+  return readdirSync(dir).filter((n) => n !== '.gitkeep')
+}
+
+/** 手动改任务：转派 / 改指令 / 删除 / 改标题 */
+export function editTask(
+  cfg: AppConfig,
+  sessionId: string,
+  workflowId: string,
+  taskId: string,
+  patch: Partial<WorkflowTask>
+): boolean {
+  const workflows = loadWorkflows(cfg, sessionId)
+  const wf = workflows.find((w) => w.id === workflowId)
+  if (!wf) return false
+  const task = wf.tasks.find((t) => t.id === taskId)
+  if (!task) return false
+  Object.assign(task, patch)
+  saveWorkflows(cfg, sessionId, workflows)
+  emit('task:update', { sessionId, taskId, patch })
+  return true
+}
+
+/** 手动重跑某个任务（群主的裁量权） */
+export async function rerunTask(
+  cfg: AppConfig,
+  sessionId: string,
+  workflowId: string,
+  taskId: string
+): Promise<void> {
+  const workflows = loadWorkflows(cfg, sessionId)
+  const wf = workflows.find((w) => w.id === workflowId)
+  const task = wf?.tasks.find((t) => t.id === taskId)
+  if (!wf || !task) return
+  patchTask(cfg, sessionId, workflowId, taskId, { status: 'pending' })
+  const controller = beginGen(sessionId)
+  try {
+    await executeWorkflow(cfg, sessionId, workflowId, controller.signal)
+  } finally {
+    endGen(sessionId, controller)
+  }
+}
+
+/** 直接指派模式：不经过管家，建一个单任务工作流 */
+/** 直接指派模式下，用关键词粗判是否为纯对话（不产出文件） */
+function isChatOnlyInstruction(text: string): boolean {
+  const chat = /打招呼|问好|你好|大家好|各位好|聊一聊|聊聊|闲聊|打个招呼|自我介绍|介绍一下自己|早上好|晚上好|嗨|hello|hi\b|在吗|谢谢|辛苦了|发表(一下)?(看法|观点)|说说(你的)?(看法|想法)/i.test(text)
+  const produce = /写(一个|一份|段|代码|文件|文档|脚本|页面|测试)?|生成|制作|产出|保存|导出|建(一个|立)|整理成|做成|输出(一份|一个|为)|报告|清单|规格|需求文档|代码|文件|\.md|\.html|\.py|\.js|\.ts/i.test(text)
+  return chat && !produce
+}
+
+async function runDirectTask(
+  cfg: AppConfig,
+  sessionId: string,
+  instruction: string,
+  agent: Agent,
+  signal?: AbortSignal
+): Promise<void> {
+  const chatOnly = isChatOnlyInstruction(instruction)
+  const workflow: Workflow = {
+    id: makeId('wf'),
+    sessionId,
+    goal: instruction,
+    tasks: [{
+      id: makeId('t'),
+      title: instruction.slice(0, 30),
+      assigneeId: agent.id,
+      deps: [],
+      status: 'pending',
+      instruction,
+      chatOnly,
+      artifacts: []
+    }],
+    status: 'running',
+    createdAt: Date.now()
+  }
+  const workflows = loadWorkflows(cfg, sessionId)
+  workflows.unshift(workflow)
+  saveWorkflows(cfg, sessionId, workflows)
+  emit('workflow:new', workflow)
+  systemMessage(cfg, sessionId, `已直接指派给 ${agent.name}`)
+  if (!signal?.aborted) {
+    await executeWorkflow(cfg, sessionId, workflow.id, signal)
+  }
+}

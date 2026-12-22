@@ -1,0 +1,9 @@
+node_modules/
+out/
+dist/
+dist-old*/
+*.exe
+config.json
+sessions/
+*.log
+.DS_Store

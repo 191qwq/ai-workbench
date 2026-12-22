@@ -1,0 +1,143 @@
+import { existsSync, mkdirSync, readFileSync, writeFileSync, readdirSync, rmSync } from 'fs'
+import { join, basename, sep } from 'path'
+import type { AppConfig, SessionData, SessionMeta, Message, Workflow } from '../shared/types'
+import { sessionsRoot } from './config'
+
+const META = 'meta.json'
+const MESSAGES = 'messages.json'
+const WORKFLOWS = 'workflows.json'
+
+export function sessionDir(cfg: AppConfig, sessionId: string): string {
+  return join(sessionsRoot(cfg), sessionId)
+}
+
+export function artifactsDir(cfg: AppConfig, sessionId: string): string {
+  return join(sessionDir(cfg, sessionId), 'artifacts')
+}
+
+export function sharedDir(cfg: AppConfig, sessionId: string): string {
+  return join(sessionDir(cfg, sessionId), 'shared')
+}
+
+export function privateDir(cfg: AppConfig, sessionId: string, agentId: string): string {
+  return join(sessionDir(cfg, sessionId), 'private', agentId)
+}
+
+export function createSession(cfg: AppConfig, title: string): SessionMeta {
+  const root = sessionsRoot(cfg)
+  mkdirSync(root, { recursive: true })
+  const id = makeId('session')
+  const dir = sessionDir(cfg, id)
+  mkdirSync(dir, { recursive: true })
+  mkdirSync(artifactsDir(cfg, id), { recursive: true })
+  mkdirSync(sharedDir(cfg, id), { recursive: true })
+  mkdirSync(join(dir, 'private'), { recursive: true })
+
+  // 为每个当前 AI 建私有库
+  for (const agent of cfg.agents) {
+    mkdirSync(privateDir(cfg, id, agent.id), { recursive: true })
+  }
+
+  const meta: SessionMeta = { id, title, createdAt: Date.now(), updatedAt: Date.now() }
+  writeJson(join(dir, META), meta)
+  writeJson(join(dir, MESSAGES), [])
+  writeJson(join(dir, WORKFLOWS), [])
+  return meta
+}
+
+export function deleteSession(cfg: AppConfig, sessionId: string): void {
+  const dir = sessionDir(cfg, sessionId)
+  // 只允许删除 sessionsRoot 下的直接子目录，防止路径穿越
+  const root = sessionsRoot(cfg)
+  if (!dir.startsWith(root + sep) || basename(dir) !== sessionId) {
+    throw new Error('非法会话路径')
+  }
+  if (existsSync(dir)) rmSync(dir, { recursive: true, force: true })
+}
+
+export function listSessions(cfg: AppConfig): SessionMeta[] {
+  const root = sessionsRoot(cfg)
+  if (!existsSync(root)) return []
+  const list: SessionMeta[] = []
+  for (const name of readdirSync(root)) {
+    const metaPath = join(root, name, META)
+    if (existsSync(metaPath)) {
+      try {
+        list.push(JSON.parse(readFileSync(metaPath, 'utf-8')) as SessionMeta)
+      } catch {
+        /* 跳过损坏的会话 */
+      }
+    }
+  }
+  return list.sort((a, b) => b.updatedAt - a.updatedAt)
+}
+
+export function loadSession(cfg: AppConfig, sessionId: string): SessionData | null {
+  const dir = sessionDir(cfg, sessionId)
+  const metaPath = join(dir, META)
+  if (!existsSync(metaPath)) return null
+  return {
+    meta: JSON.parse(readFileSync(metaPath, 'utf-8')) as SessionMeta,
+    messages: readJson<Message[]>(join(dir, MESSAGES)),
+    workflows: readJson<Workflow[]>(join(dir, WORKFLOWS))
+  }
+}
+
+export function appendMessage(cfg: AppConfig, sessionId: string, msg: Message): void {
+  const dir = sessionDir(cfg, sessionId)
+  const list = readJson<Message[]>(join(dir, MESSAGES))
+  list.push(msg)
+  writeJson(join(dir, MESSAGES), list)
+  touchMeta(cfg, sessionId)
+}
+
+export function saveWorkflows(cfg: AppConfig, sessionId: string, workflows: Workflow[]): void {
+  writeJson(join(sessionDir(cfg, sessionId), WORKFLOWS), workflows)
+  touchMeta(cfg, sessionId)
+}
+
+export function listArtifacts(cfg: AppConfig, sessionId: string): string[] {
+  const dir = artifactsDir(cfg, sessionId)
+  if (!existsSync(dir)) return []
+  const out: string[] = []
+  const walk = (d: string, prefix: string) => {
+    for (const name of readdirSync(d, { withFileTypes: true })) {
+      const rel = prefix ? `${prefix}/${name.name}` : name.name
+      if (name.isDirectory()) walk(join(d, name.name), rel)
+      else out.push(rel)
+    }
+  }
+  walk(dir, '')
+  return out
+}
+
+export function readArtifact(cfg: AppConfig, sessionId: string, rel: string): string {
+  const full = join(artifactsDir(cfg, sessionId), rel)
+  if (!full.startsWith(artifactsDir(cfg, sessionId))) throw new Error('非法路径')
+  return readFileSync(full, 'utf-8')
+}
+
+function touchMeta(cfg: AppConfig, sessionId: string): void {
+  const p = join(sessionDir(cfg, sessionId), META)
+  if (!existsSync(p)) return
+  const meta = JSON.parse(readFileSync(p, 'utf-8')) as SessionMeta
+  meta.updatedAt = Date.now()
+  writeJson(p, meta)
+}
+
+function writeJson(path: string, data: unknown): void {
+  writeFileSync(path, JSON.stringify(data, null, 2), 'utf-8')
+}
+
+function readJson<T>(path: string): T {
+  if (!existsSync(path)) return [] as T
+  return JSON.parse(readFileSync(path, 'utf-8')) as T
+}
+
+export function makeId(prefix: string): string {
+  return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`
+}
+
+export function safeName(name: string): string {
+  return basename(name.replace(/[\\/:*?"<>|]/g, '_'))
+}

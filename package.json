@@ -1,0 +1,38 @@
+{
+  "name": "qi-workbench",
+  "version": "0.1.0",
+  "private": true,
+  "description": "AI 群聊工作台 - 你当群主，AI 当群友",
+  "main": "./out/main/index.js",
+  "scripts": {
+    "dev": "electron-vite dev",
+    "build": "electron-vite build",
+    "preview": "electron-vite preview",
+    "typecheck": "tsc --noEmit",
+    "dist": "electron-vite build && electron-builder --win portable"
+  },
+  "dependencies": {
+    "vue": "^3.5.13"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "@vitejs/plugin-vue": "^5.2.1",
+    "electron": "^33.2.0",
+    "electron-builder": "^24.13.3",
+    "electron-vite": "^2.3.0",
+    "typescript": "^5.7.2",
+    "vite": "^5.4.11"
+  },
+  "build": {
+    "appId": "com.qi.workbench",
+    "productName": "qi-workbench",
+    "electronDist": "node_modules/electron/dist",
+    "asar": true,
+    "files": ["out/**/*"],
+    "win": {
+      "target": "portable",
+      "artifactName": "qi-workbench.exe",
+      "signAndEditExecutable": false
+    }
+  }
+}

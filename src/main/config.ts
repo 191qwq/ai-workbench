@@ -36,7 +36,10 @@ export function loadConfig(): AppConfig {
     const def = defaultConfig()
     return {
       providers: Array.isArray(raw.providers) && raw.providers.length ? raw.providers : def.providers,
-      agents: Array.isArray(raw.agents) && raw.agents.length ? raw.agents : def.agents,
+      agents: (Array.isArray(raw.agents) && raw.agents.length ? raw.agents : def.agents).map((a) => ({
+        ...a,
+        permission: a.permission === 'approve' || a.permission === 'read' ? a.permission : 'full'
+      })),
       sessionsDir: raw.sessionsDir || def.sessionsDir,
       theme: raw.theme === 'light' ? 'light' : 'dark',
       backgroundImage: typeof raw.backgroundImage === 'string' ? raw.backgroundImage : '',
@@ -73,6 +76,11 @@ export function projectRoot(): string {
 export function sessionsRoot(cfg: AppConfig): string {
   const p = cfg.sessionsDir
   return p.startsWith('D:') || p.startsWith('/') || p.startsWith('C:') ? p : resolve(projectRoot(), p)
+}
+
+/** 跨会话记忆根目录：<数据根>/memory/<agentId>/{SOUL.md,MEMORY.md} */
+export function memoryDir(agentId: string): string {
+  return join(projectRoot(), 'memory', agentId)
 }
 
 export function getProvider(cfg: AppConfig, id: string): Provider | undefined {

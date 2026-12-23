@@ -11,6 +11,8 @@ export interface Provider {
   model: string
 }
 
+export type PermissionMode = 'full' | 'approve' | 'read'
+
 export interface Agent {
   id: string
   name: string
@@ -19,6 +21,7 @@ export interface Agent {
   providerId: string    // 使用哪个 API 配置
   isManager: boolean    // 是否为群管家
   color: string         // UI 标识色
+  permission?: PermissionMode  // 权限档位：full 全权 / approve 写前需批准 / read 只读
 }
 
 export interface AppConfig {
@@ -37,7 +40,19 @@ export interface SessionMeta {
   updatedAt: number
 }
 
-export type MessageKind = 'text' | 'taskcard' | 'system' | 'artifact' | 'thought'
+export type MessageKind = 'text' | 'taskcard' | 'system' | 'artifact' | 'thought' | 'decision' | 'approval'
+
+/** 决策卡片：AI 中途请求拍板（decision）或写文件前的权限批准（approval） */
+export interface DecisionPayload {
+  kind: 'decision' | 'approval'
+  workflowId: string
+  taskId: string
+  agentId: string
+  question: string
+  options: string[]
+  resolved?: boolean
+  answer?: string
+}
 
 export interface Message {
   id: string
@@ -50,10 +65,19 @@ export interface Message {
   mentions: string[]
   timestamp: number
   taskId?: string
-  artifactCards?: Array<{ name: string; size: number }>  // 工作流结束时的产物卡片（含字节大小）
+  artifactCards?: Array<{ name: string; size: number; rel?: string }>  // 工作流结束时的产物卡片（含字节大小与相对路径）
+  decision?: DecisionPayload
+  report?: TaskOutcome  // 任务完成的结构化汇报
 }
 
-export type TaskStatus = 'pending' | 'running' | 'done' | 'error' | 'skipped'
+export type TaskStatus = 'pending' | 'running' | 'done' | 'error' | 'skipped' | 'blocked'
+
+export interface TaskOutcome {
+  outcome: 'succeeded' | 'failed'
+  did: string       // 做了什么
+  found: string     // 发现了什么
+  remaining: string // 还剩什么
+}
 
 export interface WorkflowTask {
   id: string
@@ -65,6 +89,8 @@ export interface WorkflowTask {
   outputHint?: string
   chatOnly?: boolean   // 纯群聊发言任务：不生成任何文件/产物
   result?: string
+  report?: TaskOutcome // 结构化完成汇报
+  decisionNote?: string // 群主对中途决策的回答
   artifacts: string[]
   startedAt?: number
   finishedAt?: number
@@ -90,6 +116,7 @@ export interface SessionData {
 // 主进程推送给渲染进程的事件
 export interface IpcEvents {
   'message:new': Message
+  'message:update': { sessionId: string; messageId: string; patch: Partial<Message> }
   'task:update': { sessionId: string; taskId: string; patch: Partial<WorkflowTask> }
   'workflow:new': Workflow
   'workflow:update': { sessionId: string; workflowId: string; status: WorkflowStatus }
@@ -118,7 +145,8 @@ export const DEFAULT_AGENTS: Agent[] = [
     role: '群管家。负责理解群主的目标，拆解成可执行的工作流，指派任务给合适的 AI，并在必要时调整分工。你只调度，不亲自写产物。',
     providerId: 'deepseek-default',
     isManager: true,
-    color: '#7F77DD'
+    color: '#7F77DD',
+    permission: 'full'
   },
   {
     id: 'planner',
@@ -127,7 +155,8 @@ export const DEFAULT_AGENTS: Agent[] = [
     role: '产品与需求分析。负责把模糊需求整理成清晰的规格、清单和验收标准。',
     providerId: 'deepseek-default',
     isManager: false,
-    color: '#1D9E75'
+    color: '#1D9E75',
+    permission: 'full'
   },
   {
     id: 'coder',
@@ -136,7 +165,8 @@ export const DEFAULT_AGENTS: Agent[] = [
     role: '通用执行者。负责写代码、生成文档、处理文件等具体产出工作。',
     providerId: 'deepseek-default',
     isManager: false,
-    color: '#378ADD'
+    color: '#378ADD',
+    permission: 'full'
   },
   {
     id: 'reviewer',
@@ -145,6 +175,7 @@ export const DEFAULT_AGENTS: Agent[] = [
     role: '质量审核。负责检查其他 AI 的产物，指出问题并给出改进建议。',
     providerId: 'deepseek-default',
     isManager: false,
-    color: '#BA7517'
+    color: '#BA7517',
+    permission: 'full'
   }
 ]

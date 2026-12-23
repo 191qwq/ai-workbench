@@ -225,6 +225,11 @@ function setupListeners() {
     if (msg.sessionId !== activeSessionId.value) return
     messages.value.push(msg)
   })
+  api.on.messageUpdate(({ sessionId, messageId, patch }) => {
+    if (sessionId !== activeSessionId.value) return
+    const m = messages.value.find((x) => x.id === messageId)
+    if (m) Object.assign(m, patch)
+  })
   api.on.taskUpdate(({ sessionId, taskId, patch }) => {
     if (sessionId !== activeSessionId.value) return
     for (const wf of workflows.value) {
@@ -304,6 +309,7 @@ onMounted(async () => {
         @abort="abortGeneration"
         @open-task="openTask"
         @open-artifact="openArtifact"
+        @answer-decision="(answer: string) => sendMessage(answer, [], 'manager')"
       />
       <WorkbenchPanel
         :workflows="workflows"

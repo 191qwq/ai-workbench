@@ -1,7 +1,7 @@
 import { BrowserWindow } from 'electron'
 import { writeFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync } from 'fs'
 import { join, dirname, extname } from 'path'
-import type { AppConfig, Agent, Message, Workflow, WorkflowTask, TaskStatus } from '../shared/types'
+import type { AppConfig, Agent, Message, Workflow, WorkflowTask, TaskStatus, TaskOutcome, DecisionPayload, PermissionMode } from '../shared/types'
 import { OWNER_ID } from '../shared/types'
 import { chat, chatJSON, isAbortError, type ChatMessage } from './ai'
 import { getProvider, getAgent, getManager } from './config'
@@ -10,9 +10,12 @@ import {
   sharedDir,
   privateDir,
   appendMessage,
+  patchMessage,
   saveWorkflows,
   listArtifacts,
   loadSession,
+  readAgentMemory,
+  ensureAgentSoul,
   makeId,
   safeName
 } from './session'
@@ -21,8 +24,26 @@ let win: BrowserWindow | null = null
 const running = new Set<string>()
 /** 每个会话当前的生成控制器，用于随时终止 */
 const controllers = new Map<string, AbortController>()
-/** 等待群主确认需求的会话：记录原始目标 */
+/** 等待群主确认需求的会话：记录原始目标（开场澄清） */
 const pendingClarify = new Map<string, string>()
+/** 任务级决策门禁：key = sessionId:taskId，等待群主拍板 */
+interface PendingGate {
+  sessionId: string
+  workflowId: string
+  taskId: string
+  agentId: string
+  messageId: string
+  kind: 'decision' | 'approval'
+  question: string
+  options: string[]
+  /** approval 时暂存待落盘的文件与已生成的文字 */
+  files?: Array<{ name: string; content: string }>
+  text?: string
+  isolate?: boolean
+  /** decision 时保存原任务上下文，回答后带着答案重新执行 */
+}
+const pendingGates = new Map<string, PendingGate>()
+function gateKey(sessionId: string, taskId: string): string { return `${sessionId}:${taskId}` }
 
 export function initWorkflow(window: BrowserWindow): void {
   win = window
@@ -60,12 +81,12 @@ export function abortSession(cfg: AppConfig, sessionId: string): void {
     controllers.delete(sessionId)
     genState(sessionId, false)
   }
-  // 把进行中的任务标记为已跳过
+  // 把进行中 / 等待决策的任务标记为已跳过
   const workflows = loadWorkflows(cfg, sessionId)
   let changed = false
   for (const wf of workflows) {
     for (const t of wf.tasks) {
-      if (t.status === 'running') {
+      if (t.status === 'running' || t.status === 'blocked') {
         t.status = 'skipped'
         t.result = '已由群主终止'
         t.finishedAt = Date.now()
@@ -81,6 +102,9 @@ export function abortSession(cfg: AppConfig, sessionId: string): void {
   }
   if (changed) saveWorkflows(cfg, sessionId, workflows)
   pendingClarify.delete(sessionId)
+  for (const [k, g] of pendingGates) {
+    if (g.sessionId === sessionId) pendingGates.delete(k)
+  }
   for (const a of cfg.agents) setAgentStatus(a.id, 'idle')
   systemMessage(cfg, sessionId, '已终止本次生成')
 }
@@ -92,6 +116,11 @@ function log(text: string, level: 'info' | 'warn' | 'error' = 'info'): void {
 function pushMessage(cfg: AppConfig, msg: Message): void {
   appendMessage(cfg, msg.sessionId, msg)
   emit('message:new', msg)
+}
+
+function updateMessage(cfg: AppConfig, sessionId: string, messageId: string, patch: Partial<Message>): void {
+  patchMessage(cfg, sessionId, messageId, patch)
+  emit('message:update', { sessionId, messageId, patch })
 }
 
 function pushTask(cfg: AppConfig, sessionId: string, taskId: string, patch: Partial<WorkflowTask>): void {
@@ -137,6 +166,13 @@ export async function handleOwnerMessage(
     mentions,
     timestamp: Date.now()
   })
+
+  // 最高优先：若某任务正在等待群主拍板/批准，这条消息视为对该门禁的回答
+  const gate = [...pendingGates.values()].find((g) => g.sessionId === sessionId)
+  if (gate) {
+    await answerGate(cfg, gate, content)
+    return
+  }
 
   if (mode === 'direct') {
     // 直接指派给被 @ 的 AI
@@ -395,12 +431,24 @@ export async function executeWorkflow(
       )
       if (!ready.length) break
 
-      await Promise.all(ready.map((t) => runTask(cfg, sessionId, workflowId, t.id, signal)))
+      // 并行写隔离：同一轮有多个产出任务时，各自写进 artifacts/<taskId>/ 子目录，避免同名文件互相覆盖
+      const parallel = ready.length > 1
+      await Promise.all(ready.map((t) => runTask(cfg, sessionId, workflowId, t.id, signal, parallel)))
     }
 
     if (signal?.aborted) return
     const final = loadWorkflows(cfg, sessionId).find((w) => w.id === workflowId)
     if (final) {
+      // 有 blocked 任务时工作流保持运行中，等待群主决策，不判完成
+      const hasBlocked = final.tasks.some((t) => t.status === 'blocked')
+      if (hasBlocked) {
+        final.status = 'running'
+        const workflows = loadWorkflows(cfg, sessionId)
+        const idx = workflows.findIndex((w) => w.id === workflowId)
+        if (idx >= 0) workflows[idx] = final
+        saveWorkflows(cfg, sessionId, workflows)
+        return
+      }
       const allDone = final.tasks.every((t) => t.status === 'done' || t.status === 'skipped' || t.status === 'error')
       const status = allDone ? 'done' : 'error'
       final.status = status
@@ -431,19 +479,19 @@ function collectArtifactCards(
   cfg: AppConfig,
   sessionId: string,
   names: string[]
-): Array<{ name: string; size: number }> {
+): Array<{ name: string; size: number; rel: string }> {
   const dir = artifactsDir(cfg, sessionId)
   const seen = new Set<string>()
-  const out: Array<{ name: string; size: number }> = []
+  const out: Array<{ name: string; size: number; rel: string }> = []
   for (const name of names) {
     if (seen.has(name)) continue
     seen.add(name)
     try {
       const full = join(dir, name)
       if (!full.startsWith(dir)) continue
-      out.push({ name, size: statSync(full).size })
+      out.push({ name: name.split('/').pop() || name, rel: name, size: statSync(full).size })
     } catch {
-      out.push({ name, size: 0 })
+      out.push({ name: name.split('/').pop() || name, rel: name, size: 0 })
     }
   }
   return out
@@ -453,7 +501,7 @@ function collectArtifactCards(
 function pushArtifactCards(
   cfg: AppConfig,
   sessionId: string,
-  cards: Array<{ name: string; size: number }>
+  cards: Array<{ name: string; size: number; rel: string }>
 ): void {
   pushMessage(cfg, {
     id: makeId('msg'),
@@ -469,13 +517,14 @@ function pushArtifactCards(
   })
 }
 
-/** 执行单个任务：组装上下文 → 调 AI → 解析产物 → 落盘 → 群里播报 */
+/** 执行单个任务：组装上下文 → 调 AI → 决策/审批门禁 → 解析产物 → 落盘 → 群里播报 */
 async function runTask(
   cfg: AppConfig,
   sessionId: string,
   workflowId: string,
   taskId: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  parallel = false
 ): Promise<void> {
   const workflows = loadWorkflows(cfg, sessionId)
   const wf = workflows.find((w) => w.id === workflowId)
@@ -494,11 +543,12 @@ async function runTask(
     return
   }
 
+  const permission: PermissionMode = agent.permission ?? 'full'
   patchTask(cfg, sessionId, workflowId, taskId, { status: 'running', startedAt: Date.now() })
   setAgentStatus(agent.id, 'busy')
 
   const messages: ChatMessage[] = [
-    { role: 'system', content: buildWorkerSystemPrompt(cfg, sessionId, agent, !!task.chatOnly) },
+    { role: 'system', content: buildWorkerSystemPrompt(cfg, sessionId, agent, !!task.chatOnly, permission) },
     { role: 'user', content: buildTaskPrompt(cfg, sessionId, wf, task) }
   ]
 
@@ -506,64 +556,258 @@ async function runTask(
     if (signal?.aborted) return
     const reply = await chat(provider, messages, { temperature: 0.7, signal })
     const parsed = parseArtifacts(reply)
-    const text = parsed.text
-    const files = task.chatOnly ? [] : parsed.files
+    const decision = parseDecision(parsed.text)
+    const outcome = parseOutcome(decision.text)
+    const text = outcome.text
+    const report = outcome.outcome
+    // 纯对话或只读权限：一律不落盘任何文件
+    const files = task.chatOnly || permission === 'read' ? [] : parsed.files
 
-    // 写产物到 artifacts 目录
-    const written: string[] = []
-    for (const f of files) {
-      const name = safeName(f.name)
-      const full = join(artifactsDir(cfg, sessionId), name)
-      mkdirSync(dirname(full), { recursive: true })
-      writeFileSync(full, f.content, 'utf-8')
-      written.push(name)
-    }
-
-    patchTask(cfg, sessionId, workflowId, taskId, {
-      status: 'done',
-      result: text,
-      artifacts: written,
-      finishedAt: Date.now()
-    })
-    setAgentStatus(agent.id, 'idle')
-
-    pushMessage(cfg, {
-      id: makeId('msg'),
-      sessionId,
-      senderId: agent.id,
-      senderName: agent.name,
-      avatar: agent.avatar,
-      content: text || '（无文字说明，产物已生成）',
-      kind: 'text',
-      mentions: [],
-      timestamp: Date.now(),
-      taskId
-    })
-
-    if (written.length) {
+    // 决策门禁：AI 中途请求群主拍板，任务转 blocked，等回答后带着答案重跑
+    if (decision.request) {
+      const messageId = makeId('msg')
+      const gate: PendingGate = {
+        sessionId, workflowId, taskId, agentId: agent.id, messageId,
+        kind: 'decision',
+        question: decision.request.question,
+        options: decision.request.options
+      }
+      pendingGates.set(gateKey(sessionId, taskId), gate)
+      patchTask(cfg, sessionId, workflowId, taskId, { status: 'blocked' })
+      setAgentStatus(agent.id, 'idle')
       pushMessage(cfg, {
-        id: makeId('msg'),
+        id: messageId,
         sessionId,
         senderId: agent.id,
         senderName: agent.name,
         avatar: agent.avatar,
-        content: `产物已落盘：${written.join('、')}`,
-        kind: 'artifact',
-        mentions: [],
+        content: text || decision.request.question,
+        kind: 'decision',
+        mentions: [OWNER_ID],
         timestamp: Date.now(),
-        taskId
+        taskId,
+        decision: {
+          kind: 'decision', workflowId, taskId, agentId: agent.id,
+          question: decision.request.question, options: decision.request.options
+        }
       })
+      return
     }
+
+    // 权限审批：approve 档位写文件前先请群主批准，暂存待落盘内容
+    if (permission === 'approve' && files.length) {
+      const messageId = makeId('msg')
+      const question = `「${agent.name}」准备写入 ${files.length} 个文件：${files.map((f) => safeName(f.name)).join('、')}。是否允许？`
+      const options = ['允许写入', '拒绝写入']
+      const gate: PendingGate = {
+        sessionId, workflowId, taskId, agentId: agent.id, messageId,
+        kind: 'approval', question, options,
+        files, text, isolate: parallel
+      }
+      pendingGates.set(gateKey(sessionId, taskId), gate)
+      patchTask(cfg, sessionId, workflowId, taskId, { status: 'blocked' })
+      setAgentStatus(agent.id, 'idle')
+      pushMessage(cfg, {
+        id: messageId,
+        sessionId,
+        senderId: agent.id,
+        senderName: agent.name,
+        avatar: agent.avatar,
+        content: question,
+        kind: 'approval',
+        mentions: [OWNER_ID],
+        timestamp: Date.now(),
+        taskId,
+        decision: { kind: 'approval', workflowId, taskId, agentId: agent.id, question, options }
+      })
+      return
+    }
+
+    // 落盘（并行产出任务写进 artifacts/<taskId>/，避免同名互相覆盖）
+    const written = writeFiles(cfg, sessionId, files, parallel ? taskId : undefined)
+
+    patchTask(cfg, sessionId, workflowId, taskId, {
+      status: 'done',
+      result: text,
+      report: report ?? undefined,
+      artifacts: written,
+      finishedAt: Date.now()
+    })
+    setAgentStatus(agent.id, 'idle')
+    finishTaskBroadcast(cfg, sessionId, agent, taskId, text, written, report)
   } catch (e) {
     if (isAbortError(e, signal)) {
       patchTask(cfg, sessionId, workflowId, taskId, { status: 'skipped', result: '已由群主终止', finishedAt: Date.now() })
       return
     }
     const msg = e instanceof Error ? e.message : String(e)
-    patchTask(cfg, sessionId, workflowId, taskId, { status: 'error', result: msg, finishedAt: Date.now() })
+    patchTask(cfg, sessionId, workflowId, taskId, {
+      status: 'error',
+      result: msg,
+      report: { outcome: 'failed', did: '', found: '', remaining: msg },
+      finishedAt: Date.now()
+    })
     setAgentStatus(agent.id, 'error')
     systemMessage(cfg, sessionId, `${agent.name} 执行失败：${msg}`)
     log(`runTask ${taskId} error: ${msg}`, 'error')
+  }
+}
+
+/** 群主回答决策/审批后：解锁任务并继续推进工作流 */
+async function answerGate(cfg: AppConfig, gate: PendingGate, answer: string): Promise<void> {
+  pendingGates.delete(gateKey(gate.sessionId, gate.taskId))
+  const agent = getAgent(cfg, gate.agentId)
+  const answerTrim = answer.trim()
+
+  // 把决策卡片标记为已回答
+  updateMessage(cfg, gate.sessionId, gate.messageId, {
+    decision: {
+      kind: gate.kind,
+      workflowId: gate.workflowId,
+      taskId: gate.taskId,
+      agentId: gate.agentId,
+      question: gate.question,
+      options: gate.options,
+      resolved: true,
+      answer: answerTrim
+    }
+  })
+
+  if (gate.kind === 'approval') {
+    const reject = /拒绝|不允许|不行|不批准|不要|取消|\bno\b/i.test(answerTrim)
+    const allow = !reject && /允许|同意|可以|好|确认|批准|.ok|\byes\b/i.test(answerTrim)
+    if (allow) {
+      const written = writeFiles(cfg, gate.sessionId, gate.files ?? [], gate.isolate ? gate.taskId : undefined)
+      patchTask(cfg, gate.sessionId, gate.workflowId, gate.taskId, {
+        status: 'done',
+        result: gate.text,
+        report: parseOutcome(gate.text ?? '').outcome ?? undefined,
+        artifacts: written,
+        decisionNote: `群主批准写入：${answerTrim}`,
+        finishedAt: Date.now()
+      })
+      if (agent) finishTaskBroadcast(cfg, gate.sessionId, agent, gate.taskId, gate.text ?? '', written, parseOutcome(gate.text ?? '').outcome)
+    } else {
+      patchTask(cfg, gate.sessionId, gate.workflowId, gate.taskId, {
+        status: 'done',
+        result: gate.text || '群主拒绝写入文件',
+        artifacts: [],
+        decisionNote: `群主拒绝写入：${answerTrim}`,
+        finishedAt: Date.now()
+      })
+      systemMessage(cfg, gate.sessionId, `群主已拒绝${agent ? `「${agent.name}」` : ''}写入文件，任务按纯文字完成`)
+    }
+    if (agent) setAgentStatus(agent.id, 'idle')
+  } else {
+    // 决策门禁：把群主回答写进任务上下文，重新执行
+    patchTask(cfg, gate.sessionId, gate.workflowId, gate.taskId, {
+      status: 'pending',
+      decisionNote: `你此前询问：「${gate.question}」\n群主回答：${answerTrim}\n请据此继续完成本任务。`
+    })
+  }
+
+  const controller = beginGen(gate.sessionId)
+  try {
+    if (!controller.signal.aborted) {
+      await executeWorkflow(cfg, gate.sessionId, gate.workflowId, controller.signal)
+    }
+  } finally {
+    endGen(gate.sessionId, controller)
+  }
+}
+
+/** 任务完成后的群里播报（发言 + 产物落盘提示） */
+function finishTaskBroadcast(
+  cfg: AppConfig,
+  sessionId: string,
+  agent: Agent,
+  taskId: string,
+  text: string,
+  written: string[],
+  report: TaskOutcome | null
+): void {
+  pushMessage(cfg, {
+    id: makeId('msg'),
+    sessionId,
+    senderId: agent.id,
+    senderName: agent.name,
+    avatar: agent.avatar,
+    content: text || (written.length ? '（无文字说明，产物已生成）' : '（已完成，无文字说明）'),
+    kind: 'text',
+    mentions: [],
+    timestamp: Date.now(),
+    taskId,
+    report: report ?? undefined
+  })
+
+  if (written.length) {
+    pushMessage(cfg, {
+      id: makeId('msg'),
+      sessionId,
+      senderId: agent.id,
+      senderName: agent.name,
+      avatar: agent.avatar,
+      content: `产物已落盘：${written.join('、')}`,
+      kind: 'artifact',
+      mentions: [],
+      timestamp: Date.now(),
+      taskId
+    })
+  }
+}
+
+/** 落盘文件，isolatePrefix 存在时写进 artifacts/<isolatePrefix>/ 子目录 */
+function writeFiles(cfg: AppConfig, sessionId: string, files: ParsedFile[], isolatePrefix?: string): string[] {
+  const base = artifactsDir(cfg, sessionId)
+  const written: string[] = []
+  for (const f of files) {
+    const name = safeName(f.name)
+    if (!name) continue
+    const rel = isolatePrefix ? `${safeName(isolatePrefix)}/${name}` : name
+    const full = join(base, rel)
+    if (!full.startsWith(base)) continue
+    mkdirSync(dirname(full), { recursive: true })
+    writeFileSync(full, f.content, 'utf-8')
+    written.push(rel)
+  }
+  return written
+}
+
+/** 从 AI 回复中提取中途决策请求：<<<DECISION:问题>>>选项1|选项2<<<ENDDEC>>> */
+function parseDecision(text: string): { text: string; request: { question: string; options: string[] } | null } {
+  const re = /<<<DECISION:([^\n>]+)>>>\s*([\s\S]*?)\s*<<<ENDDEC>>>/
+  const m = re.exec(text)
+  if (!m) return { text, request: null }
+  const question = m[1]!.trim()
+  const options = m[2]!
+    .split(/[|\n]/)
+    .map((s) => s.replace(/^\s*[-*\d.、)]\s*/, '').trim())
+    .filter(Boolean)
+  return {
+    text: text.replace(re, '').trim(),
+    request: { question, options: options.length ? options : ['按你建议的方案', '换一种方案'] }
+  }
+}
+
+/** 从 AI 回复中提取结构化完成汇报：<<<OUTCOME>>>{...}<<<ENDOUTCOME>>> */
+function parseOutcome(text: string): { text: string; outcome: TaskOutcome | null } {
+  const re = /<<<OUTCOME>>>\s*([\s\S]*?)\s*<<<ENDOUTCOME>>>/
+  const m = re.exec(text)
+  if (!m) return { text, outcome: null }
+  const clean = text.replace(re, '').trim()
+  try {
+    const obj = JSON.parse(m[1]!.trim()) as Partial<TaskOutcome>
+    return {
+      text: clean,
+      outcome: {
+        outcome: obj.outcome === 'failed' ? 'failed' : 'succeeded',
+        did: String(obj.did ?? ''),
+        found: String(obj.found ?? ''),
+        remaining: String(obj.remaining ?? '')
+      }
+    }
+  } catch {
+    return { text: clean, outcome: null }
   }
 }
 
@@ -583,10 +827,28 @@ function patchTask(
   pushTask(cfg, sessionId, taskId, patch)
 }
 
-function buildWorkerSystemPrompt(cfg: AppConfig, sessionId: string, agent: Agent, chatOnly: boolean): string {
+/** 注入每个 AI 的跨会话记忆（SOUL.md 人设 / MEMORY.md 长期记忆） */
+function buildMemoryBlock(agent: Agent): string {
+  ensureAgentSoul(agent.id, agent.role)
+  const soul = readAgentMemory(agent.id, 'SOUL').trim()
+  const memory = readAgentMemory(agent.id, 'MEMORY').trim()
+  const parts: string[] = []
+  if (soul) parts.push(`【你的身份设定 / SOUL】\n${soul.slice(0, 2000)}`)
+  if (memory) parts.push(`【你跨会话记住的事 / MEMORY】\n${memory.slice(0, 3000)}`)
+  return parts.length ? `\n\n${parts.join('\n\n')}` : ''
+}
+
+function buildWorkerSystemPrompt(
+  cfg: AppConfig,
+  sessionId: string,
+  agent: Agent,
+  chatOnly: boolean,
+  permission: PermissionMode
+): string {
+  const memory = buildMemoryBlock(agent)
   // 纯对话任务：不注入产物协议与资源库，避免模型把「打招呼」脑补成写代码/生成文件
   if (chatOnly) {
-    return `你是群聊里的 AI 成员「${agent.name}」（背景设定：${agent.role}）。
+    return `你是群聊里的 AI 成员「${agent.name}」（背景设定：${agent.role}）。${memory}
 
 现在这是一次纯群聊互动，不是产出文件的任务，也不需要套用岗位背景去交付任何规格、代码或文档。
 规则：
@@ -600,8 +862,27 @@ function buildWorkerSystemPrompt(cfg: AppConfig, sessionId: string, agent: Agent
   const artifacts = listArtifacts(cfg, sessionId)
   const shared = listDirFiles(sharedDir(cfg, sessionId))
   const priv = listDirFiles(privateDir(cfg, sessionId, agent.id))
+
+  const permNote = permission === 'read'
+    ? '\n- 权限档位【只读】：你只能读取资料、用文字发言，禁止产出任何文件，也不要输出 <<<FILE:...>>> 标记。'
+    : permission === 'approve'
+      ? '\n- 权限档位【写前批准】：你可以产出文件，但群主批准后才真正落盘；请照常按格式给出文件的完整内容。'
+      : ''
+
+  // 决策与结构化汇报协议：只读档位不产出文件，也不需要这两段协议
+  const gateProtocol = permission === 'read' ? '' : `
+- 中途若遇到需要群主拍板的关键选择（方案分歧、口径不确定、不可逆操作），不要自行假设，输出下面这段后本轮暂停，等群主回答后系统会带着答案让你继续：
+<<<DECISION:要请群主拍板的问题>>>
+选项一|选项二|选项三
+<<<ENDDEC>>>
+- 任务结束前，在回复末尾附一段结构化汇报（系统记录用，不会直接显示给群主）：
+<<<OUTCOME>>>
+{"outcome":"succeeded","did":"做了什么","found":"发现了什么","remaining":"还剩什么"}
+<<<ENDOUTCOME>>>
+  失败时 outcome 填 "failed"；三项都要如实填写，没有就填空字符串。`
+
   return `你是群聊里的 AI 成员「${agent.name}」。
-你的职责：${agent.role}
+你的职责：${agent.role}${memory}
 
 你在群里发言，同时可以产出文件。要写文件时，用下面的格式输出（每个文件一段）：
 
@@ -614,7 +895,7 @@ function buildWorkerSystemPrompt(cfg: AppConfig, sessionId: string, agent: Agent
 - 可以有多个文件段落；不需要写文件时就不写这些标记。
 - 在文件段落之外，用简短文字向群里说明你做了什么（这段文字会显示成群消息）。
 - 不要声称写了文件却不给标记；要写就必须给完整内容。
-- 认真完成指令，产物要能直接用。
+- 认真完成指令，产物要能直接用。${permNote}${gateProtocol}
 
 当前共享资源库文件：${shared.length ? shared.join('、') : '（空）'}
 你的私有库文件：${priv.length ? priv.join('、') : '（空）'}
@@ -636,7 +917,7 @@ function buildTaskPrompt(cfg: AppConfig, sessionId: string, wf: Workflow, task: 
 
   const tail = task.chatOnly
     ? '请直接在群里用简短文字回复，不要生成任何文件或代码。'
-    : '请开始工作，完成后按格式给出产物。'
+    : '请开始工作，完成后按格式给出产物与结构化汇报。'
 
   return `## 本次任务：${task.title}
 
@@ -644,6 +925,8 @@ function buildTaskPrompt(cfg: AppConfig, sessionId: string, wf: Workflow, task: 
 ${task.instruction}
 
 ${task.outputHint ? `## 期望产物文件名\n${task.outputHint}\n` : ''}
+
+${task.decisionNote ? `## 群主对中途决策的回答\n${task.decisionNote}\n` : ''}
 
 ${deps ? `## 其他 AI 已经完成的工作（供你参考/衔接）\n${deps}` : ''}
 

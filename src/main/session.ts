@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync, readdirSync, rmSync } from 'fs'
 import { join, basename, sep } from 'path'
 import type { AppConfig, SessionData, SessionMeta, Message, Workflow } from '../shared/types'
-import { sessionsRoot } from './config'
+import { sessionsRoot, memoryDir } from './config'
 
 const META = 'meta.json'
 const MESSAGES = 'messages.json'
@@ -91,6 +91,21 @@ export function appendMessage(cfg: AppConfig, sessionId: string, msg: Message): 
   touchMeta(cfg, sessionId)
 }
 
+/** 原地更新一条消息（如决策卡片被回答后标记 resolved） */
+export function patchMessage(
+  cfg: AppConfig,
+  sessionId: string,
+  messageId: string,
+  patch: Partial<Message>
+): void {
+  const p = join(sessionDir(cfg, sessionId), MESSAGES)
+  const list = readJson<Message[]>(p)
+  const idx = list.findIndex((m) => m.id === messageId)
+  if (idx < 0) return
+  Object.assign(list[idx]!, patch)
+  writeJson(p, list)
+}
+
 export function saveWorkflows(cfg: AppConfig, sessionId: string, workflows: Workflow[]): void {
   writeJson(join(sessionDir(cfg, sessionId), WORKFLOWS), workflows)
   touchMeta(cfg, sessionId)
@@ -132,6 +147,28 @@ function writeJson(path: string, data: unknown): void {
 function readJson<T>(path: string): T {
   if (!existsSync(path)) return [] as T
   return JSON.parse(readFileSync(path, 'utf-8')) as T
+}
+
+/** 读取某个 AI 的跨会话记忆文件（SOUL.md 人设 / MEMORY.md 长期记忆） */
+export function readAgentMemory(agentId: string, which: 'SOUL' | 'MEMORY'): string {
+  const p = join(memoryDir(agentId), `${which}.md`)
+  return existsSync(p) ? readFileSync(p, 'utf-8') : ''
+}
+
+/** 写入某个 AI 的跨会话记忆文件 */
+export function writeAgentMemory(agentId: string, which: 'SOUL' | 'MEMORY', content: string): void {
+  const dir = memoryDir(agentId)
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(join(dir, `${which}.md`), content, 'utf-8')
+}
+
+/** 首次使用时用 config 里的人设初始化 SOUL.md，不覆盖已有内容 */
+export function ensureAgentSoul(agentId: string, role: string): void {
+  const p = join(memoryDir(agentId), 'SOUL.md')
+  if (!existsSync(p)) {
+    mkdirSync(memoryDir(agentId), { recursive: true })
+    writeFileSync(p, role, 'utf-8')
+  }
 }
 
 export function makeId(prefix: string): string {

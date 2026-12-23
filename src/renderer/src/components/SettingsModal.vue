@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, nextTick } from 'vue'
-import type { AppConfig, Provider, Agent, ProviderPreset } from '../../../shared/types'
+import type { AppConfig, Provider, Agent, ProviderPreset, PermissionMode } from '../../../shared/types'
 
 const props = defineProps<{
   config: AppConfig
@@ -29,6 +29,30 @@ const bgStyle = computed(() =>
 )
 const editingAgent = ref<string | null>(null)
 const showEmoji = ref<string | null>(null)
+const memoryOpen = ref<string | null>(null)
+const soulText = ref('')
+const memText = ref('')
+const memorySaving = ref(false)
+const memoryToast = ref('')
+
+async function toggleMemory(agent: Agent) {
+  if (memoryOpen.value === agent.id) {
+    memoryOpen.value = null
+    return
+  }
+  memoryOpen.value = agent.id
+  soulText.value = await window.api.memory.get(agent.id, 'SOUL')
+  memText.value = await window.api.memory.get(agent.id, 'MEMORY')
+}
+
+async function saveMemory(agent: Agent) {
+  memorySaving.value = true
+  await window.api.memory.save(agent.id, 'SOUL', soulText.value)
+  await window.api.memory.save(agent.id, 'MEMORY', memText.value)
+  memorySaving.value = false
+  memoryToast.value = `已保存「${agent.name}」的记忆文件`
+  setTimeout(() => { memoryToast.value = '' }, 2200)
+}
 
 const presets: Array<{ key: ProviderPreset; label: string; baseURL: string; model: string }> = [
   { key: 'deepseek', label: 'DeepSeek', baseURL: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
@@ -71,7 +95,8 @@ function addAgent() {
     role: '通用 AI 助手。',
     providerId: draft.value.providers[0]?.id ?? '',
     isManager: false,
-    color: '#7F77DD'
+    color: '#7F77DD',
+    permission: 'full'
   })
 }
 function removeAgent(i: number) { draft.value.agents.splice(i, 1) }
@@ -184,6 +209,33 @@ onMounted(async () => {
             <div class="field">
               <label>人设 / 职责</label>
               <textarea v-model="a.role" rows="2"></textarea>
+            </div>
+            <div class="field">
+              <label>权限档位</label>
+              <select v-model="a.permission">
+                <option value="full">全权 · 可直接写产物</option>
+                <option value="approve">写前批准 · 落盘前需群主确认</option>
+                <option value="read">只读 · 只能发言，不写文件</option>
+              </select>
+              <div class="hint">「写前批准」会在 AI 准备写文件时弹出审批卡片；「只读」下 AI 只参与讨论。</div>
+            </div>
+            <div class="memory-entry">
+              <button @click="toggleMemory(a)">{{ memoryOpen === a.id ? '收起记忆文件' : '📝 跨会话记忆 SOUL / MEMORY' }}</button>
+              <span v-if="memoryToast && memoryOpen === a.id" class="memory-toast">{{ memoryToast }}</span>
+            </div>
+            <div v-if="memoryOpen === a.id" class="memory-editor">
+              <div class="field">
+                <label>SOUL.md · 身份设定（跨会话保留）</label>
+                <textarea v-model="soulText" rows="3" placeholder="首次执行时会自动用人设初始化"></textarea>
+              </div>
+              <div class="field">
+                <label>MEMORY.md · 长期记忆（可让 AI 自己总结沉淀）</label>
+                <textarea v-model="memText" rows="4" placeholder="记录跨会话需要记住的事实、偏好、约定"></textarea>
+              </div>
+              <button class="primary" :disabled="memorySaving" @click="saveMemory(a)">
+                {{ memorySaving ? '保存中…' : '保存记忆文件' }}
+              </button>
+              <div class="hint">存放在数据根目录 memory/{{ a.id }}/ 下，每次执行任务时自动注入到该 AI 的上下文。</div>
             </div>
           </div>
           <button @click="addAgent">＋ 添加 AI 成员</button>

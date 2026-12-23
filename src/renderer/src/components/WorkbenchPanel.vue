@@ -51,7 +51,7 @@ function saveEdit(wf: Workflow, t: WorkflowTask) {
 function cancelEdit() { editing.value = null }
 
 function statusIcon(s: string): string {
-  return s === 'done' ? '✓' : s === 'running' ? '⟳' : s === 'error' ? '✗' : '○'
+  return s === 'done' ? '✓' : s === 'running' ? '⟳' : s === 'error' ? '✗' : s === 'blocked' ? '⏸' : '○'
 }
 function agentName(id: string): string {
   return props.agents.find((a) => a.id === id)?.name ?? id
@@ -89,7 +89,7 @@ interface TraceItem {
   to: string[]
   text: string
   time: number
-  kind: 'task' | 'talk' | 'artifact'
+  kind: 'task' | 'talk' | 'artifact' | 'decision'
 }
 
 /** 协作轨迹：AI 之间的调用派活与互相交流，按时间排序 */
@@ -102,6 +102,8 @@ const trace = computed<TraceItem[]>(() => {
       out.push({ id: m.id, from: m.senderName, avatar: m.avatar, to, text: m.content, time: m.timestamp, kind: 'task' })
     } else if (m.kind === 'artifact') {
       out.push({ id: m.id, from: m.senderName, avatar: m.avatar, to, text: m.content, time: m.timestamp, kind: 'artifact' })
+    } else if (m.kind === 'decision' || m.kind === 'approval') {
+      out.push({ id: m.id, from: m.senderName, avatar: m.avatar, to, text: `[${m.kind === 'approval' ? '权限批准' : '需要拍板'}] ${m.decision?.question ?? m.content}`, time: m.timestamp, kind: 'decision' })
     } else {
       out.push({ id: m.id, from: m.senderName, avatar: m.avatar, to, text: m.content, time: m.timestamp, kind: 'talk' })
     }
@@ -167,6 +169,15 @@ function traceTime(t: number): string {
                 <div>{{ t.instruction }}</div>
                 <div v-if="t.result" style="margin-top:8px;color:var(--text-2)">结果</div>
                 <div v-if="t.result">{{ t.result }}</div>
+                <div v-if="t.decisionNote" class="decision-note">决策：{{ t.decisionNote }}</div>
+                <div v-if="t.report" class="outcome-box">
+                  <div class="outcome-head">
+                    <span class="report-tag" :class="t.report.outcome">{{ t.report.outcome === 'succeeded' ? '✓ 完成汇报' : '✗ 失败汇报' }}</span>
+                  </div>
+                  <div v-if="t.report.did"><b>做了：</b>{{ t.report.did }}</div>
+                  <div v-if="t.report.found"><b>发现：</b>{{ t.report.found }}</div>
+                  <div v-if="t.report.remaining"><b>剩余：</b>{{ t.report.remaining }}</div>
+                </div>
                 <div v-if="t.artifacts.length" class="files">
                   <span
                     v-for="f in t.artifacts"

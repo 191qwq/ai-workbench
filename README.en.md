@@ -36,6 +36,11 @@ API keys are stored only on your machine in `C:\Users\<you>\AppData\Roaming\qi-w
 - **Stop anytime**: while AIs are working, the send button turns into a square stop button; click it to abort the current model call and stop remaining tasks (like WorkBuddy). When idle, it is an up-arrow send icon.
 - **Chat stays chat**: purely conversational requests like "say hi, everyone", "share your take", or "introduce yourself" are split into multiple AIs speaking in the group — no code, docs, or artifact files are generated. Files are only produced when you explicitly ask to write/generate/create one.
 - AIs @ each other to communicate; task cards can be opened to inspect details, edit instructions, reassign, or rerun.
+- **Decision gates**: when an AI hits a key choice (conflicting approaches, ambiguous requirements) it posts a "Decision needed" card and pauses that task. Pick an option or just reply, and it resumes with your answer.
+- **Structured completion reports**: each finished task reports *what it did / what it found / what remains*, shown both in chat and in the right-panel task details.
+- **Permission tiers**: set each AI individually to **Full** (write outputs directly), **Approve** (shows an approval card before anything is written to disk), or **Read-only** (discussion only, no files).
+- **Cross-session memory**: each AI has `SOUL.md` (identity) and `MEMORY.md` (long-term memory) under `<data-root>\memory\<AI>\`, injected into every task. View/edit them in Settings → AI Members → Cross-session Memory.
+- **Parallel write isolation**: outputs from parallel tasks in the same round go into `artifacts\<task-id>\`, so same-named files never overwrite each other.
 
 ## Interface Settings
 
@@ -54,10 +59,12 @@ API keys are stored only on your machine in `C:\Users\<you>\AppData\Roaming\qi-w
 Each session automatically creates a folder:
 
 ```
-<exe-dir>\sessions\<session-id>\
-├── artifacts\       output files (everything the AIs generate)
-├── shared\          shared resource library, readable by all
-└── private\<AI>\    private workspace per AI
+<exe-dir>\
+├── sessions\<session-id>\
+│   ├── artifacts\       output files (parallel tasks go into <task-id>\ subfolders)
+│   ├── shared\          shared resource library, readable by all
+│   └── private\<AI>\    private workspace per AI
+└── memory\<AI>\        SOUL.md (identity) + MEMORY.md (long-term memory), kept across sessions
 ```
 
 > The data root defaults to the exe's directory and can be overridden with the `QI_DATA_DIR` environment variable.

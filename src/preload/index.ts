@@ -52,8 +52,17 @@ const api = {
   workflow: {
     get: (sessionId: string): Promise<Workflow[]> => ipcRenderer.invoke('workflow:get', sessionId)
   },
+  memory: {
+    get: (agentId: string, which: 'SOUL' | 'MEMORY'): Promise<string> =>
+      ipcRenderer.invoke('memory:get', agentId, which),
+    save: (agentId: string, which: 'SOUL' | 'MEMORY', content: string): Promise<{ ok: boolean }> =>
+      ipcRenderer.invoke('memory:save', agentId, which, content)
+  },
   on: {
     message: (cb: (msg: Message) => void) => ipcRenderer.on('message:new', (_e, msg) => cb(msg)),
+    messageUpdate: (
+      cb: (p: { sessionId: string; messageId: string; patch: Partial<Message> }) => void
+    ) => ipcRenderer.on('message:update', (_e, p) => cb(p)),
     taskUpdate: (cb: (p: { sessionId: string; taskId: string; patch: Partial<WorkflowTask> }) => void) =>
       ipcRenderer.on('task:update', (_e, p) => cb(p)),
     workflowNew: (cb: (wf: Workflow) => void) => ipcRenderer.on('workflow:new', (_e, wf) => cb(wf)),

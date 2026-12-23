@@ -16,6 +16,7 @@ const emit = defineEmits<{
   abort: []
   openTask: [workflowId: string, taskId: string]
   openArtifact: [rel: string]
+  answerDecision: [answer: string]
 }>()
 
 const draft = ref('')
@@ -65,6 +66,11 @@ function renderContent(msg: Message): string {
   return msg.content
 }
 
+function promptCustomAnswer(question: string) {
+  const answer = window.prompt(`回答：${question}`)
+  if (answer && answer.trim()) emit('answerDecision', answer.trim())
+}
+
 function findWorkflow(taskId: string): { wf: Workflow; taskId: string } | null {
   for (const wf of props.workflows) {
     if (wf.id === taskId && wf.tasks.length) return { wf, taskId: wf.tasks[0]!.id }
@@ -75,7 +81,7 @@ function findWorkflow(taskId: string): { wf: Workflow; taskId: string } | null {
 }
 
 function statusIcon(s: string): string {
-  return s === 'done' ? '✓' : s === 'running' ? '⟳' : s === 'error' ? '✗' : '○'
+  return s === 'done' ? '✓' : s === 'running' ? '⟳' : s === 'error' ? '✗' : s === 'blocked' ? '⏸' : '○'
 }
 
 function agentName(id: string): string {
@@ -135,7 +141,9 @@ function fileBadge(name: string): { glyph: string; color: string } {
           mine: msg.senderId === 'owner',
           system: msg.kind === 'system' && !msg.artifactCards,
           artifact: msg.kind === 'artifact',
-          cards: !!msg.artifactCards?.length
+          cards: !!msg.artifactCards?.length,
+          decision: (msg.kind === 'decision' || msg.kind === 'approval') && !!msg.decision,
+          report: !!msg.report
         }"
       >
         <div class="avatar" :style="{ background: msg.senderId === 'owner' ? 'var(--accent-soft)' : 'var(--bg-3)' }">
@@ -148,13 +156,38 @@ function fileBadge(name: string): { glyph: string; color: string } {
           </div>
           <div class="bubble">{{ renderContent(msg) }}</div>
 
+          <div v-if="msg.decision" class="decision-card" :class="{ resolved: msg.decision.resolved }">
+            <div class="decision-head">
+              <span class="decision-badge">{{ msg.decision.kind === 'approval' ? '权限批准' : '需要拍板' }}</span>
+              <span v-if="msg.decision.resolved" class="decision-done">已回答</span>
+            </div>
+            <div class="decision-q">{{ msg.decision.question }}</div>
+            <div v-if="!msg.decision.resolved" class="decision-options">
+              <button
+                v-for="opt in msg.decision.options"
+                :key="opt"
+                class="decision-opt"
+                @click="emit('answerDecision', opt)"
+              >{{ opt }}</button>
+              <button class="decision-opt custom" @click="promptCustomAnswer(msg.decision.question)">自定义回答…</button>
+            </div>
+            <div v-else class="decision-answer">群主回答：{{ msg.decision.answer }}</div>
+          </div>
+
+          <div v-if="msg.report" class="report-strip">
+            <span class="report-tag" :class="msg.report.outcome">{{ msg.report.outcome === 'succeeded' ? '完成' : '失败' }}</span>
+            <span v-if="msg.report.did">做了：{{ msg.report.did }}</span>
+            <span v-if="msg.report.found">发现：{{ msg.report.found }}</span>
+            <span v-if="msg.report.remaining">剩余：{{ msg.report.remaining }}</span>
+          </div>
+
           <div v-if="msg.artifactCards?.length" class="artifact-cards">
             <div
               v-for="f in msg.artifactCards"
-              :key="f.name"
+              :key="f.rel || f.name"
               class="artifact-card"
               :title="`打开 ${f.name}`"
-              @click="emit('openArtifact', f.name)"
+              @click="emit('openArtifact', f.rel || f.name)"
             >
               <span class="file-badge" :style="{ background: fileBadge(f.name).color }">{{ fileBadge(f.name).glyph }}</span>
               <div class="card-meta">

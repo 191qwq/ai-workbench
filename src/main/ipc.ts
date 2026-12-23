@@ -11,7 +11,9 @@ import {
   artifactsDir,
   listArtifacts,
   readArtifact,
-  sessionDir
+  sessionDir,
+  readAgentMemory,
+  writeAgentMemory
 } from './session'
 import { initWorkflow, handleOwnerMessage, editTask, rerunTask, abortSession } from './workflow'
 import { testProvider } from './ai'
@@ -136,6 +138,12 @@ export function registerIpc(win: BrowserWindow): void {
   })
 
   ipcMain.handle('workflow:get', (_e, sessionId: string) => loadSession(loadConfig(), sessionId)?.workflows ?? [])
+
+  ipcMain.handle('memory:get', (_e, agentId: string, which: 'SOUL' | 'MEMORY') => readAgentMemory(agentId, which))
+  ipcMain.handle('memory:save', (_e, agentId: string, which: 'SOUL' | 'MEMORY', content: string) => {
+    writeAgentMemory(agentId, which, content)
+    return { ok: true }
+  })
 }
 
 function toDataUrl(path: string, ext: string): string {

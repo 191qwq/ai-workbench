@@ -80,7 +80,7 @@ function statusText(id: string): string {
         @click="emit('selectSession', s.id)"
         @contextmenu="onSessionMenu($event, s)"
       >
-        <div class="t"># {{ s.title }}</div>
+        <div class="t">{{ s.title }}</div>
         <div class="s">{{ new Date(s.updatedAt).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) }}</div>
       </div>
       <div v-if="!props.sessions.length" style="font-size:11px;color:var(--text-2);padding:6px 2px">还没有会话，点 ＋ 新建</div>
@@ -93,9 +93,9 @@ function statusText(id: string): string {
     </div>
     <div class="panel-body">
       <div class="member">
-        <div class="avatar" style="background:var(--accent-soft);color:var(--accent-text)">👤</div>
+        <div class="avatar">👤</div>
         <div class="info">
-          <div class="name">你 <span class="badge" style="background:var(--bg-3);color:var(--text-1)">群主</span></div>
+          <div class="name">你 <span class="badge">群主</span></div>
           <div class="sub">真人</div>
         </div>
       </div>
@@ -106,7 +106,7 @@ function statusText(id: string): string {
         title="右键可编辑或删除"
         @contextmenu="onAgentMenu($event, a)"
       >
-        <div class="avatar" :style="{ background: a.color + '33', color: a.color }">
+        <div class="avatar">
           <img v-if="a.avatar.startsWith('file:')" :src="a.avatar" />
           <template v-else>{{ a.avatar || a.name.slice(0, 1) }}</template>
         </div>

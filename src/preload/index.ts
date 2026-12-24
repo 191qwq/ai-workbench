@@ -24,6 +24,8 @@ const api = {
     list: (): Promise<SessionMeta[]> => ipcRenderer.invoke('session:list'),
     create: (title: string): Promise<SessionData> => ipcRenderer.invoke('session:create', title),
     get: (sessionId: string): Promise<SessionData | null> => ipcRenderer.invoke('session:get', sessionId),
+    rename: (sessionId: string, title: string): Promise<{ ok: boolean }> =>
+      ipcRenderer.invoke('session:rename', sessionId, title),
     delete: (sessionId: string): Promise<{ ok: boolean }> => ipcRenderer.invoke('session:delete', sessionId),
     openFolder: (sessionId: string): Promise<void> => ipcRenderer.invoke('session:openFolder', sessionId),
     openArtifacts: (sessionId: string): Promise<void> => ipcRenderer.invoke('session:openArtifacts', sessionId)
@@ -52,6 +54,10 @@ const api = {
   workflow: {
     get: (sessionId: string): Promise<Workflow[]> => ipcRenderer.invoke('workflow:get', sessionId)
   },
+  decision: {
+    answer: (sessionId: string, taskId: string, answer: string): Promise<{ ok: boolean }> =>
+      ipcRenderer.invoke('decision:answer', sessionId, taskId, answer)
+  },
   memory: {
     get: (agentId: string, which: 'SOUL' | 'MEMORY'): Promise<string> =>
       ipcRenderer.invoke('memory:get', agentId, which),
@@ -63,7 +69,7 @@ const api = {
     messageUpdate: (
       cb: (p: { sessionId: string; messageId: string; patch: Partial<Message> }) => void
     ) => ipcRenderer.on('message:update', (_e, p) => cb(p)),
-    taskUpdate: (cb: (p: { sessionId: string; taskId: string; patch: Partial<WorkflowTask> }) => void) =>
+    taskUpdate: (cb: (p: { sessionId: string; workflowId: string; taskId: string; patch: Partial<WorkflowTask> }) => void) =>
       ipcRenderer.on('task:update', (_e, p) => cb(p)),
     workflowNew: (cb: (wf: Workflow) => void) => ipcRenderer.on('workflow:new', (_e, wf) => cb(wf)),
     workflowUpdate: (cb: (p: { sessionId: string; workflowId: string; status: string }) => void) =>
@@ -74,6 +80,8 @@ const api = {
       ipcRenderer.on('log', (_e, p) => cb(p)),
     genState: (cb: (p: { sessionId: string; active: boolean }) => void) =>
       ipcRenderer.on('gen:state', (_e, p) => cb(p)),
+    sessionRenamed: (cb: (p: { sessionId: string; title: string }) => void) =>
+      ipcRenderer.on('session:renamed', (_e, p) => cb(p)),
     openSettings: (cb: (tab?: string) => void) => ipcRenderer.on('menu:open-settings', (_e, tab?: string) => cb(tab))
   }
 }

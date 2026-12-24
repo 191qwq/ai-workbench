@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, nextTick, watch, onMounted, onUnmounted } from 'vue'
-import type { Message, Agent, Workflow } from '../../../shared/types'
+import type { Message, Agent, Workflow, DecisionPayload } from '../../../shared/types'
 
 const props = defineProps<{
   sessionId: string
@@ -9,6 +9,7 @@ const props = defineProps<{
   agents: Agent[]
   workflows: Workflow[]
   generating: boolean
+  workbenchOpen: boolean
 }>()
 
 const emit = defineEmits<{
@@ -16,7 +17,10 @@ const emit = defineEmits<{
   abort: []
   openTask: [workflowId: string, taskId: string]
   openArtifact: [rel: string]
-  answerDecision: [answer: string]
+  answerDecision: [taskId: string, answer: string]
+  renameSession: [title: string]
+  openSearch: []
+  toggleWorkbench: []
 }>()
 
 const draft = ref('')
@@ -66,9 +70,16 @@ function renderContent(msg: Message): string {
   return msg.content
 }
 
-function promptCustomAnswer(question: string) {
-  const answer = window.prompt(`回答：${question}`)
-  if (answer && answer.trim()) emit('answerDecision', answer.trim())
+function renameTitle() {
+  const next = window.prompt('修改会话名称', props.title || '')
+  if (next && next.trim() && next.trim() !== props.title) {
+    emit('renameSession', next.trim())
+  }
+}
+
+function promptCustomAnswer(d: DecisionPayload) {
+  const answer = window.prompt(`回答：${d.question}`)
+  if (answer && answer.trim()) emit('answerDecision', d.taskId, answer.trim())
 }
 
 function findWorkflow(taskId: string): { wf: Workflow; taskId: string } | null {
@@ -121,12 +132,28 @@ function fileBadge(name: string): { glyph: string; color: string } {
 <template>
   <div class="panel panel-center">
     <div class="panel-head chat-head">
-      <span style="font-size:14px;font-weight:500"># {{ props.title || '未命名会话' }}</span>
+      <span class="chat-title">{{ props.title || '新会话' }}</span>
+      <button class="ghost edit-title" title="重命名会话" @click="renameTitle">✎</button>
       <span style="flex:1"></span>
-      <span style="font-size:11px;color:var(--text-2)">{{ props.messages.length }} 条消息</span>
+      <button class="head-icon" title="对话搜索 / 对话记录" @click="emit('openSearch')">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="10.8" cy="10.8" r="6.5" /><path d="m15.8 15.8 4.2 4.2" />
+        </svg>
+      </button>
+      <button
+        class="head-icon"
+        :class="{ on: props.workbenchOpen }"
+        title="展开 / 收起工作台"
+        @click="emit('toggleWorkbench')"
+      >
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="3" y="4.5" width="18" height="15" rx="2" /><path d="M14.5 4.5v15" />
+        </svg>
+      </button>
     </div>
 
     <div class="chat-scroll" ref="scrollEl">
+      <div class="chat-inner">
       <div v-if="!props.messages.length" class="chat-empty">
         <div style="font-size:34px">💬</div>
         <div class="big">群里还很安静</div>
@@ -136,6 +163,7 @@ function fileBadge(name: string): { glyph: string; color: string } {
       <div
         v-for="msg in props.messages"
         :key="msg.id"
+        :id="'msg-' + msg.id"
         class="msg"
         :class="{
           mine: msg.senderId === 'owner',
@@ -167,9 +195,9 @@ function fileBadge(name: string): { glyph: string; color: string } {
                 v-for="opt in msg.decision.options"
                 :key="opt"
                 class="decision-opt"
-                @click="emit('answerDecision', opt)"
+                @click="emit('answerDecision', msg.decision.taskId, opt)"
               >{{ opt }}</button>
-              <button class="decision-opt custom" @click="promptCustomAnswer(msg.decision.question)">自定义回答…</button>
+              <button class="decision-opt custom" @click="promptCustomAnswer(msg.decision)">自定义回答…</button>
             </div>
             <div v-else class="decision-answer">群主回答：{{ msg.decision.answer }}</div>
           </div>
@@ -211,68 +239,69 @@ function fileBadge(name: string): { glyph: string; color: string } {
           </div>
         </div>
       </div>
+      </div>
     </div>
 
-    <div class="composer">
-      <div class="mode-switch">
-        <button :class="{ active: mode === 'manager' }" @click="mode = 'manager'">管家调度</button>
-        <button :class="{ active: mode === 'direct' }" @click="mode = 'direct'">直接指派</button>
-        <span style="flex:1"></span>
-        <div class="mention-wrap" ref="mentionWrap">
-          <button
-            class="mention-trigger"
-            :class="{ on: showMention || mentions.length > 0 }"
-            @click="showMention = !showMention"
-          >
-            @ 选择成员<span v-if="mentions.length" class="mention-count">{{ mentions.length }}</span>
-            <span class="caret">{{ showMention ? '▴' : '▾' }}</span>
-          </button>
-          <div v-if="showMention" class="mention-menu">
-            <div class="mention-menu-head">
-              <span>@ 要派给谁</span>
-              <button v-if="mentions.length" class="ghost" @click="mentions = []">清空</button>
-            </div>
-            <button
-              v-for="a in props.agents"
-              :key="a.id"
-              class="mention-option"
-              :class="{ on: mentions.includes(a.id) }"
-              @click="toggleMention(a.id)"
-            >
-              <span class="opt-avatar">{{ a.avatar }}</span>
-              <span class="opt-name">{{ a.name }}<small>{{ a.isManager ? '群管家' : 'AI 成员' }}</small></span>
-              <span class="opt-check">{{ mentions.includes(a.id) ? '✓' : '' }}</span>
-            </button>
-          </div>
-        </div>
-      </div>
-      <div class="composer-hint">
-        {{ mode === 'manager' ? '管家会拆解你的目标并分派任务' : '直接指派给上面选中的 AI' }} · Enter 发送，Shift+Enter 换行
-      </div>
-      <div class="composer-row">
+    <div class="composer-wrap">
+      <div class="composer-card">
         <textarea
           v-model="draft"
-          placeholder="说点什么…"
+          class="composer-input"
+          placeholder="今天帮你做些什么？@ 选择成员派活，Enter 发送"
           @keydown="onKeydown"
         ></textarea>
-        <button
-          v-if="!props.generating"
-          class="send-btn"
-          title="发送"
-          @click="send"
-        >
-          <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
-            <path d="M12 4.5 5.5 11h4.2v8.5h4.6V11h4.2z" fill="currentColor" />
-          </svg>
-        </button>
-        <button
-          v-else
-          class="stop-btn"
-          title="点击终止生成"
-          @click="emit('abort')"
-        >
-          <span class="stop-square"></span>
-        </button>
+        <div class="composer-bar">
+          <div class="mode-switch">
+            <button :class="{ active: mode === 'manager' }" @click="mode = 'manager'">管家调度</button>
+            <button :class="{ active: mode === 'direct' }" @click="mode = 'direct'">直接指派</button>
+          </div>
+          <div class="mention-wrap" ref="mentionWrap">
+            <button
+              class="mention-trigger"
+              :class="{ on: showMention || mentions.length > 0 }"
+              @click="showMention = !showMention"
+            >
+              @ 成员<span v-if="mentions.length" class="mention-count">{{ mentions.length }}</span>
+              <span class="caret">{{ showMention ? '▴' : '▾' }}</span>
+            </button>
+            <div v-if="showMention" class="mention-menu">
+              <div class="mention-menu-head">
+                <span>@ 要派给谁</span>
+                <button v-if="mentions.length" class="ghost" @click="mentions = []">清空</button>
+              </div>
+              <button
+                v-for="a in props.agents"
+                :key="a.id"
+                class="mention-option"
+                :class="{ on: mentions.includes(a.id) }"
+                @click="toggleMention(a.id)"
+              >
+                <span class="opt-avatar">{{ a.avatar }}</span>
+                <span class="opt-name">{{ a.name }}<small>{{ a.isManager ? '群管家' : 'AI 成员' }}</small></span>
+                <span class="opt-check">{{ mentions.includes(a.id) ? '✓' : '' }}</span>
+              </button>
+            </div>
+          </div>
+          <span style="flex:1"></span>
+          <button
+            v-if="!props.generating"
+            class="send-btn"
+            title="发送"
+            @click="send"
+          >
+            <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+              <path d="M12 4.5 5.5 11h4.2v8.5h4.6V11h4.2z" fill="currentColor" />
+            </svg>
+          </button>
+          <button
+            v-else
+            class="stop-btn"
+            title="点击终止生成"
+            @click="emit('abort')"
+          >
+            <span class="stop-square"></span>
+          </button>
+        </div>
       </div>
     </div>
   </div>

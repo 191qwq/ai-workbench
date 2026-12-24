@@ -9,7 +9,7 @@
     "build": "electron-vite build",
     "preview": "electron-vite preview",
     "typecheck": "tsc --noEmit",
-    "dist": "electron-vite build && electron-builder --win portable"
+    "dist": "electron-vite build && electron-builder --win portable && node -e \"require('fs').copyFileSync('dist/qi-workbench.exe','qi-workbench.exe');console.log('exe -> 根目录 qi-workbench.exe')\""
   },
   "dependencies": {
     "vue": "^3.5.13"

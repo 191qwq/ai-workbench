@@ -117,11 +117,12 @@ export interface SessionData {
 export interface IpcEvents {
   'message:new': Message
   'message:update': { sessionId: string; messageId: string; patch: Partial<Message> }
-  'task:update': { sessionId: string; taskId: string; patch: Partial<WorkflowTask> }
+  'task:update': { sessionId: string; workflowId: string; taskId: string; patch: Partial<WorkflowTask> }
   'workflow:new': Workflow
   'workflow:update': { sessionId: string; workflowId: string; status: WorkflowStatus }
   'agent:status': { agentId: string; status: 'idle' | 'busy' | 'error' }
   'log': { level: 'info' | 'warn' | 'error'; text: string }
+  'session:renamed': { sessionId: string; title: string }
 }
 
 export const OWNER_ID = 'owner'

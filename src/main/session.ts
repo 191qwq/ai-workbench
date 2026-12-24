@@ -132,6 +132,16 @@ export function readArtifact(cfg: AppConfig, sessionId: string, rel: string): st
   return readFileSync(full, 'utf-8')
 }
 
+/** 修改会话标题（首条消息提取关键词后自动命名） */
+export function renameSession(cfg: AppConfig, sessionId: string, title: string): void {
+  const p = join(sessionDir(cfg, sessionId), META)
+  if (!existsSync(p)) return
+  const meta = JSON.parse(readFileSync(p, 'utf-8')) as SessionMeta
+  meta.title = title
+  meta.updatedAt = Date.now()
+  writeJson(p, meta)
+}
+
 function touchMeta(cfg: AppConfig, sessionId: string): void {
   const p = join(sessionDir(cfg, sessionId), META)
   if (!existsSync(p)) return

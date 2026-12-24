@@ -4,6 +4,7 @@ import type { AppConfig, Message, SessionData, SessionMeta, Workflow, WorkflowTa
 import MemberPanel from './components/MemberPanel.vue'
 import ChatPanel from './components/ChatPanel.vue'
 import WorkbenchPanel from './components/WorkbenchPanel.vue'
+import HistoryDrawer from './components/HistoryDrawer.vue'
 import SettingsModal from './components/SettingsModal.vue'
 
 const api = window.api
@@ -23,6 +24,42 @@ const toast = ref('')
 const editingTask = ref<{ workflowId: string; taskId: string } | null>(null)
 const bgDataUrl = ref<string | null>(null)
 const generating = ref(false)
+const workbenchOpen = ref(false)
+const historyOpen = ref(false)
+const historyPinned = ref(false)
+let histTimer: ReturnType<typeof setTimeout> | null = null
+function openHistory() {
+  if (histTimer) clearTimeout(histTimer)
+  historyOpen.value = true
+}
+function scheduleCloseHistory() {
+  if (historyPinned.value) return
+  if (histTimer) clearTimeout(histTimer)
+  histTimer = setTimeout(() => { historyOpen.value = false }, 280)
+}
+function toggleHistorySearch() {
+  if (historyPinned.value && historyOpen.value) {
+    historyPinned.value = false
+    historyOpen.value = false
+    return
+  }
+  if (histTimer) clearTimeout(histTimer)
+  historyPinned.value = true
+  historyOpen.value = true
+}
+function closeHistory() {
+  if (histTimer) clearTimeout(histTimer)
+  historyPinned.value = false
+  historyOpen.value = false
+}
+function jumpToMessage(id: string) {
+  const el = document.getElementById('msg-' + id)
+  if (el) {
+    el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    el.classList.add('flash')
+    setTimeout(() => el.classList.remove('flash'), 1200)
+  }
+}
 
 function applyTheme() {
   document.documentElement.setAttribute('data-theme', config.value.theme || 'dark')
@@ -91,6 +128,23 @@ async function sendMessage(content: string, mentions: string[], mode: 'manager' 
   }
 }
 
+async function renameSession(title: string) {
+  if (!activeSessionId.value) return
+  await api.session.rename(activeSessionId.value, title)
+  const s = sessions.value.find((x) => x.id === activeSessionId.value)
+  if (s) s.title = title
+  showToast('会话已重命名')
+}
+
+async function answerDecision(taskId: string, answer: string) {
+  if (!activeSessionId.value) return
+  try {
+    await api.decision.answer(activeSessionId.value, taskId, answer)
+  } catch (e) {
+    showToast('回答失败：' + (e instanceof Error ? e.message : String(e)))
+  }
+}
+
 async function abortGeneration() {
   if (!activeSessionId.value) return
   await api.chat.abort(activeSessionId.value)
@@ -121,7 +175,7 @@ async function rerunTask(workflowId: string, taskId: string) {
 
 function openTask(workflowId: string, taskId: string) {
   editingTask.value = { workflowId, taskId }
-  // 右侧面板会自动展示；这里给个提示
+  workbenchOpen.value = true
   showToast('任务详情已在右侧展开')
 }
 
@@ -230,9 +284,10 @@ function setupListeners() {
     const m = messages.value.find((x) => x.id === messageId)
     if (m) Object.assign(m, patch)
   })
-  api.on.taskUpdate(({ sessionId, taskId, patch }) => {
+  api.on.taskUpdate(({ sessionId, workflowId, taskId, patch }) => {
     if (sessionId !== activeSessionId.value) return
-    for (const wf of workflows.value) {
+    const wf = workflows.value.find((x) => x.id === workflowId)
+    if (wf) {
       const t = wf.tasks.find((x) => x.id === taskId)
       if (t) Object.assign(t, patch)
     }
@@ -241,9 +296,9 @@ function setupListeners() {
     if (wf.sessionId !== activeSessionId.value) return
     workflows.value.unshift(wf)
   })
-  api.on.workflowUpdate(({ sessionId, status }) => {
+  api.on.workflowUpdate(({ sessionId, workflowId, status }) => {
     if (sessionId !== activeSessionId.value) return
-    const wf = workflows.value[0]
+    const wf = workflows.value.find((x) => x.id === workflowId)
     if (wf) wf.status = status as Workflow['status']
   })
   api.on.agentStatus(({ agentId, status }) => {
@@ -254,6 +309,10 @@ function setupListeners() {
   })
   api.on.genState(({ sessionId, active }) => {
     if (sessionId === activeSessionId.value) generating.value = active
+  })
+  api.on.sessionRenamed(({ sessionId, title }) => {
+    const s = sessions.value.find((x) => x.id === sessionId)
+    if (s) s.title = title
   })
   api.on.openSettings((tab) => openSettings(tab || 'api'))
 }
@@ -274,16 +333,7 @@ onMounted(async () => {
 
 <template>
   <div class="app-shell">
-    <div class="titlebar">
-      <button class="dot r" title="关闭" @click="api.win.close()"></button>
-      <button class="dot y" title="最小化" @click="api.win.minimize()"></button>
-      <button class="dot g" title="最大化 / 还原" @click="api.win.toggleMaximize()"></button>
-      <span class="brand">AI 群工作台</span>
-      <span class="spacer"></span>
-      <button class="ghost" @click="openSettings('appearance')">⚙ 设置</button>
-    </div>
-
-    <div class="main-grid">
+    <div class="main-grid" :class="{ 'wb-open': workbenchOpen }">
       <MemberPanel
         :sessions="sessions"
         :active-session-id="activeSessionId"
@@ -305,13 +355,18 @@ onMounted(async () => {
         :agents="config.agents"
         :workflows="workflows"
         :generating="generating"
+        :workbench-open="workbenchOpen"
         @send="sendMessage"
         @abort="abortGeneration"
         @open-task="openTask"
         @open-artifact="openArtifact"
-        @answer-decision="(answer: string) => sendMessage(answer, [], 'manager')"
+        @answer-decision="answerDecision"
+        @rename-session="renameSession"
+        @open-search="toggleHistorySearch"
+        @toggle-workbench="workbenchOpen = !workbenchOpen"
       />
       <WorkbenchPanel
+        v-if="workbenchOpen"
         :workflows="workflows"
         :agents="config.agents"
         :messages="messages"
@@ -321,6 +376,14 @@ onMounted(async () => {
         @rerun-task="rerunTask"
         @open-artifact="openArtifact"
         @open-artifacts="openArtifacts"
+      />
+      <HistoryDrawer
+        :messages="messages"
+        :open="historyOpen"
+        :pinned="historyPinned"
+        @open="openHistory"
+        @close="scheduleCloseHistory"
+        @jump="jumpToMessage"
       />
     </div>
 

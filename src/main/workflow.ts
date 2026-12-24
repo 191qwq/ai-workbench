@@ -14,6 +14,7 @@ import {
   saveWorkflows,
   listArtifacts,
   loadSession,
+  renameSession,
   readAgentMemory,
   ensureAgentSoul,
   makeId,
@@ -123,9 +124,16 @@ function updateMessage(cfg: AppConfig, sessionId: string, messageId: string, pat
   emit('message:update', { sessionId, messageId, patch })
 }
 
-function pushTask(cfg: AppConfig, sessionId: string, taskId: string, patch: Partial<WorkflowTask>): void {
-  emit('task:update', { sessionId, taskId, patch })
-  emit('workflow:update', { sessionId, workflowId: '', status: 'running' })
+function pushTask(
+  cfg: AppConfig,
+  sessionId: string,
+  workflowId: string,
+  taskId: string,
+  patch: Partial<WorkflowTask>
+): void {
+  emit('task:update', { sessionId, workflowId, taskId, patch })
+  // 带真实 workflowId，避免前端把首个工作流误标为进行中
+  emit('workflow:update', { sessionId, workflowId, status: 'running' })
 }
 
 function setAgentStatus(agentId: string, status: 'idle' | 'busy' | 'error'): void {
@@ -147,6 +155,26 @@ function systemMessage(cfg: AppConfig, sessionId: string, content: string): void
   })
 }
 
+/** 从首条消息提取关键词作为会话名（本地规则，不额外烧 API） */
+function deriveSessionTitle(content: string): string {
+  let s = content
+    .replace(/@[^\s@]+/g, '')          // 去掉 @提及
+    .replace(/\s+/g, ' ')              // 合并空白
+    .replace(/^[，。！？、,.!?：:\s]+/, '') // 去开头标点
+    .trim()
+  // 去掉常见客套前缀
+  s = s.replace(/^(请|帮我|帮忙|麻烦|我想|我要|能不能|给大家|你们几个|各位)/, '').trim()
+  // 取到第一个句末标点，长度上限 24 字
+  const first = s.split(/[。！？!?\n]/)[0] || s
+  const title = first.length > 24 ? first.slice(0, 24) + '…' : first
+  return title || '新会话'
+}
+
+/** 判断是否为默认会话名（需要被关键词命名替换） */
+function isDefaultTitle(title: string): boolean {
+  return !title || title === '新会话' || /^会话\s*\d/.test(title)
+}
+
 /** 群主发消息入口：@了管家或指定模式则触发工作流 */
 export async function handleOwnerMessage(
   cfg: AppConfig,
@@ -155,6 +183,14 @@ export async function handleOwnerMessage(
   mentions: string[],
   mode: 'manager' | 'direct'
 ): Promise<void> {
+  // 默认命名的会话，在群主第一条消息时按关键词自动命名
+  const meta = loadSession(cfg, sessionId)?.meta
+  if (meta && isDefaultTitle(meta.title)) {
+    const title = deriveSessionTitle(content)
+    renameSession(cfg, sessionId, title)
+    emit('session:renamed', { sessionId, title })
+  }
+
   pushMessage(cfg, {
     id: makeId('msg'),
     sessionId,
@@ -168,9 +204,14 @@ export async function handleOwnerMessage(
   })
 
   // 最高优先：若某任务正在等待群主拍板/批准，这条消息视为对该门禁的回答
-  const gate = [...pendingGates.values()].find((g) => g.sessionId === sessionId)
-  if (gate) {
-    await answerGate(cfg, gate, content)
+  // 点卡片走 answerDecision 精确匹配；自由打字时若仅有一个等待门禁则兜底回答它
+  const gates = [...pendingGates.values()].filter((g) => g.sessionId === sessionId)
+  if (gates.length === 1) {
+    await answerGate(cfg, gates[0]!, content)
+    return
+  }
+  if (gates.length > 1) {
+    systemMessage(cfg, sessionId, `当前有 ${gates.length} 个任务在等你拍板，请直接点对应卡片上的选项回答`)
     return
   }
 
@@ -598,7 +639,7 @@ async function runTask(
     if (permission === 'approve' && files.length) {
       const messageId = makeId('msg')
       const question = `「${agent.name}」准备写入 ${files.length} 个文件：${files.map((f) => safeName(f.name)).join('、')}。是否允许？`
-      const options = ['允许写入', '拒绝写入']
+      const options = ['允许写入', '拒绝写入', '再问一次']
       const gate: PendingGate = {
         sessionId, workflowId, taskId, agentId: agent.id, messageId,
         kind: 'approval', question, options,
@@ -653,30 +694,83 @@ async function runTask(
   }
 }
 
+/** 点决策/审批卡片回答：按 sessionId:taskId 精确匹配门禁，避免并行时答到上一个 */
+export async function answerDecision(
+  cfg: AppConfig,
+  sessionId: string,
+  taskId: string,
+  answer: string
+): Promise<void> {
+  const gate = pendingGates.get(gateKey(sessionId, taskId))
+  if (!gate) {
+    systemMessage(cfg, sessionId, '该决策已处理或已失效，请查看最新卡片')
+    return
+  }
+  // 卡片回答同样在群里显示群主的选择
+  pushMessage(cfg, {
+    id: makeId('msg'),
+    sessionId,
+    senderId: OWNER_ID,
+    senderName: '你',
+    avatar: '👤',
+    content: answer,
+    kind: 'text',
+    mentions: [],
+    timestamp: Date.now()
+  })
+  await answerGate(cfg, gate, answer)
+}
+
+type ApprovalVerdict = 'allow' | 'reject' | 'ask-again'
+
+/** 审批三态判定：只有明确允许/拒绝才放行，含糊表述一律先反问 */
+function classifyApproval(text: string): ApprovalVerdict {
+  const t = text.trim().toLowerCase()
+  if (!t) return 'ask-again'
+  // 明确拒绝（优先判断，避免「可以但不写」之类被当成允许）
+  if (
+    /^(拒绝|拒绝写入|不允许|不批准|不写|不要写|别写|不要|取消|否|不|no|reject|deny)[!！。.,，\s]*$/.test(t) ||
+    /^(不|别|不要)(允许|批准|写|能|行)/.test(t)
+  ) return 'reject'
+  // 明确允许：整句只允许出现允许词与标点，避免「可以先不写」蒙混过关
+  if (
+    /^(允许|允许写入|同意|批准|可以|可以写|写吧|写入|确认|好的|好|行|ok|okay|yes|approve|allow)[!！。.,，\s]*$/.test(t)
+  ) return 'allow'
+  return 'ask-again'
+}
+
 /** 群主回答决策/审批后：解锁任务并继续推进工作流 */
 async function answerGate(cfg: AppConfig, gate: PendingGate, answer: string): Promise<void> {
-  pendingGates.delete(gateKey(gate.sessionId, gate.taskId))
   const agent = getAgent(cfg, gate.agentId)
   const answerTrim = answer.trim()
 
-  // 把决策卡片标记为已回答
-  updateMessage(cfg, gate.sessionId, gate.messageId, {
-    decision: {
-      kind: gate.kind,
-      workflowId: gate.workflowId,
-      taskId: gate.taskId,
-      agentId: gate.agentId,
-      question: gate.question,
-      options: gate.options,
-      resolved: true,
-      answer: answerTrim
-    }
-  })
-
+  // 审批门禁三态判定：含糊回答先反问，不解锁、不标记卡片已回答
   if (gate.kind === 'approval') {
-    const reject = /拒绝|不允许|不行|不批准|不要|取消|\bno\b/i.test(answerTrim)
-    const allow = !reject && /允许|同意|可以|好|确认|批准|.ok|\byes\b/i.test(answerTrim)
-    if (allow) {
+    const verdict = classifyApproval(answerTrim)
+    if (verdict === 'ask-again') {
+      systemMessage(
+        cfg,
+        gate.sessionId,
+        '没太确定你是允许还是拒绝写入，请点选「允许写入 / 拒绝写入 / 再问一次」，或直接回复「允许」「拒绝」。'
+      )
+      return
+    }
+
+    pendingGates.delete(gateKey(gate.sessionId, gate.taskId))
+    updateMessage(cfg, gate.sessionId, gate.messageId, {
+      decision: {
+        kind: gate.kind,
+        workflowId: gate.workflowId,
+        taskId: gate.taskId,
+        agentId: gate.agentId,
+        question: gate.question,
+        options: gate.options,
+        resolved: true,
+        answer: answerTrim
+      }
+    })
+
+    if (verdict === 'allow') {
       const written = writeFiles(cfg, gate.sessionId, gate.files ?? [], gate.isolate ? gate.taskId : undefined)
       patchTask(cfg, gate.sessionId, gate.workflowId, gate.taskId, {
         status: 'done',
@@ -700,6 +794,19 @@ async function answerGate(cfg: AppConfig, gate: PendingGate, answer: string): Pr
     if (agent) setAgentStatus(agent.id, 'idle')
   } else {
     // 决策门禁：把群主回答写进任务上下文，重新执行
+    pendingGates.delete(gateKey(gate.sessionId, gate.taskId))
+    updateMessage(cfg, gate.sessionId, gate.messageId, {
+      decision: {
+        kind: gate.kind,
+        workflowId: gate.workflowId,
+        taskId: gate.taskId,
+        agentId: gate.agentId,
+        question: gate.question,
+        options: gate.options,
+        resolved: true,
+        answer: answerTrim
+      }
+    })
     patchTask(cfg, gate.sessionId, gate.workflowId, gate.taskId, {
       status: 'pending',
       decisionNote: `你此前询问：「${gate.question}」\n群主回答：${answerTrim}\n请据此继续完成本任务。`
@@ -824,7 +931,7 @@ function patchTask(
   if (!wf || !task) return
   Object.assign(task, patch)
   saveWorkflows(cfg, sessionId, workflows)
-  pushTask(cfg, sessionId, taskId, patch)
+  pushTask(cfg, sessionId, workflowId, taskId, patch)
 }
 
 /** 注入每个 AI 的跨会话记忆（SOUL.md 人设 / MEMORY.md 长期记忆） */

@@ -12,10 +12,11 @@ import {
   listArtifacts,
   readArtifact,
   sessionDir,
+  renameSession,
   readAgentMemory,
   writeAgentMemory
 } from './session'
-import { initWorkflow, handleOwnerMessage, editTask, rerunTask, abortSession } from './workflow'
+import { initWorkflow, handleOwnerMessage, answerDecision, editTask, rerunTask, abortSession } from './workflow'
 import { testProvider } from './ai'
 import type { Provider } from '../shared/types'
 
@@ -88,6 +89,10 @@ export function registerIpc(win: BrowserWindow): void {
     const data = loadSession(cfg, meta.id)
     return data
   })
+  ipcMain.handle('session:rename', (_e, sessionId: string, title: string) => {
+    renameSession(loadConfig(), sessionId, title)
+    return { ok: true }
+  })
   ipcMain.handle('session:get', (_e, sessionId: string) => loadSession(loadConfig(), sessionId))
   ipcMain.handle('session:delete', (_e, sessionId: string) => {
     deleteSession(loadConfig(), sessionId)
@@ -134,6 +139,12 @@ export function registerIpc(win: BrowserWindow): void {
 
   ipcMain.handle('chat:abort', (_e, sessionId: string) => {
     abortSession(loadConfig(), sessionId)
+    return { ok: true }
+  })
+
+  // 点决策/审批卡片：带 taskId 精确匹配门禁
+  ipcMain.handle('decision:answer', async (_e, sessionId: string, taskId: string, answer: string) => {
+    await answerDecision(loadConfig(), sessionId, taskId, answer)
     return { ok: true }
   })
 

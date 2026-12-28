@@ -1,6 +1,6 @@
 import { app } from 'electron'
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'fs'
-import { join, resolve } from 'path'
+import { join, resolve, isAbsolute } from 'path'
 import type { AppConfig, Agent, Provider } from '../shared/types'
 import { DEFAULT_AGENTS, DEFAULT_PROVIDERS, OWNER_ID } from '../shared/types'
 
@@ -75,7 +75,7 @@ export function projectRoot(): string {
 
 export function sessionsRoot(cfg: AppConfig): string {
   const p = cfg.sessionsDir
-  return p.startsWith('D:') || p.startsWith('/') || p.startsWith('C:') ? p : resolve(projectRoot(), p)
+  return isAbsolute(p) || /^[a-zA-Z]:[\\/]/.test(p) ? p : resolve(projectRoot(), p)
 }
 
 /** 跨会话记忆根目录：<数据根>/memory/<agentId>/{SOUL.md,MEMORY.md} */

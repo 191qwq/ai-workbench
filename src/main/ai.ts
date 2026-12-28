@@ -46,10 +46,11 @@ export async function chat(
 
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 120000)
+  const onAbort = () => controller.abort()
   // 外部终止信号（用户点停止按钮）联动到 fetch
   if (options.signal) {
     if (options.signal.aborted) controller.abort()
-    else options.signal.addEventListener('abort', () => controller.abort(), { once: true })
+    else options.signal.addEventListener('abort', onAbort, { once: true })
   }
 
   try {
@@ -80,6 +81,7 @@ export async function chat(
     return content
   } finally {
     clearTimeout(timer)
+    options.signal?.removeEventListener('abort', onAbort)
   }
 }
 

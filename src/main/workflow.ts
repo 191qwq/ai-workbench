@@ -18,7 +18,8 @@ import {
   readAgentMemory,
   ensureAgentSoul,
   makeId,
-  safeName
+  safeName,
+  isSubPath
 } from './session'
 
 let win: BrowserWindow | null = null
@@ -92,7 +93,7 @@ export function abortSession(cfg: AppConfig, sessionId: string): void {
         t.result = '已由群主终止'
         t.finishedAt = Date.now()
         changed = true
-        emit('task:update', { sessionId, taskId: t.id, patch: { status: 'skipped', result: '已由群主终止', finishedAt: t.finishedAt } })
+        emit('task:update', { sessionId, workflowId: wf.id, taskId: t.id, patch: { status: 'skipped', result: '已由群主终止', finishedAt: t.finishedAt } })
       }
     }
     if (wf.status === 'running') {
@@ -132,8 +133,10 @@ function pushTask(
   patch: Partial<WorkflowTask>
 ): void {
   emit('task:update', { sessionId, workflowId, taskId, patch })
-  // 带真实 workflowId，避免前端把首个工作流误标为进行中
-  emit('workflow:update', { sessionId, workflowId, status: 'running' })
+  // 仅在任务进入活跃/等待状态时同步工作流为运行中，避免终态更新误覆写状态
+  if (patch.status === 'pending' || patch.status === 'running' || patch.status === 'blocked') {
+    emit('workflow:update', { sessionId, workflowId, status: 'running' })
+  }
 }
 
 function setAgentStatus(agentId: string, status: 'idle' | 'busy' | 'error'): void {
@@ -216,13 +219,14 @@ export async function handleOwnerMessage(
   }
 
   if (mode === 'direct') {
-    // 直接指派给被 @ 的 AI
-    const targetId = mentions.find((id) => getAgent(cfg, id))
-    const target = targetId ? getAgent(cfg, targetId) : undefined
-    if (target) {
+    // 直接指派给所有被 @ 的 AI（去重且保持选择顺序）
+    const targets = [...new Set(mentions)]
+      .map((id) => getAgent(cfg, id))
+      .filter((a): a is Agent => !!a)
+    if (targets.length) {
       const controller = beginGen(sessionId)
       try {
-        await runDirectTask(cfg, sessionId, content, target, controller.signal)
+        await runDirectTask(cfg, sessionId, content, targets, controller.signal)
       } finally {
         endGen(sessionId, controller)
       }
@@ -460,10 +464,33 @@ export async function executeWorkflow(
     const wf = workflows.find((w) => w.id === workflowId)
     if (!wf) return
 
+    const failedDeps = new Set<string>(
+      wf.tasks.filter((t) => t.status === 'error').map((t) => t.id)
+    )
+
     while (true) {
       if (signal?.aborted) return
       const current = loadWorkflows(cfg, sessionId).find((w) => w.id === workflowId)
       if (!current) break
+      for (const t of current.tasks) {
+        if (t.status === 'error') failedDeps.add(t.id)
+      }
+      // 若前置任务失败（或被级联跳过），立即跳过依赖它的 pending 任务，避免静默卡死
+      let cascaded = false
+      for (const t of current.tasks) {
+        if (t.status === 'pending' && t.deps.some((d) => failedDeps.has(d))) {
+          const finishedAt = Date.now()
+          patchTask(cfg, sessionId, workflowId, t.id, {
+            status: 'skipped',
+            result: '前置任务执行失败，已跳过',
+            finishedAt
+          })
+          failedDeps.add(t.id)
+          cascaded = true
+        }
+      }
+      if (cascaded) continue
+
       const ready = current.tasks.filter(
         (t) => t.status === 'pending' && t.deps.every((d) => {
           const dep = current.tasks.find((x) => x.id === d)
@@ -490,25 +517,28 @@ export async function executeWorkflow(
         saveWorkflows(cfg, sessionId, workflows)
         return
       }
-      const allDone = final.tasks.every((t) => t.status === 'done' || t.status === 'skipped' || t.status === 'error')
-      const status = allDone ? 'done' : 'error'
+      const hasError = final.tasks.some((t) => t.status === 'error')
+      const hasUnfinished = final.tasks.some((t) => t.status === 'pending' || t.status === 'running')
+      const status = hasError || hasUnfinished ? 'error' : 'done'
       final.status = status
       const workflows = loadWorkflows(cfg, sessionId)
       const idx = workflows.findIndex((w) => w.id === workflowId)
       if (idx >= 0) workflows[idx] = final
       saveWorkflows(cfg, sessionId, workflows)
       emit('workflow:update', { sessionId, workflowId, status })
-      const cards = status === 'done'
-        ? collectArtifactCards(cfg, sessionId, final.tasks.flatMap((t) => t.artifacts))
-        : []
+      const cards = collectArtifactCards(
+        cfg,
+        sessionId,
+        final.tasks.filter((t) => t.status === 'done').flatMap((t) => t.artifacts)
+      )
       systemMessage(
         cfg,
         sessionId,
-        status !== 'done' ? '部分任务未完成，请查看工作流'
+        status !== 'done' ? '部分任务失败或未完成，请查看工作流'
           : cards.length ? '任务全部完成，产物已落盘'
           : '本轮对话完成'
       )
-      if (status === 'done' && cards.length) pushArtifactCards(cfg, sessionId, cards)
+      if (cards.length) pushArtifactCards(cfg, sessionId, cards)
     }
   } finally {
     running.delete(key)
@@ -529,7 +559,7 @@ function collectArtifactCards(
     seen.add(name)
     try {
       const full = join(dir, name)
-      if (!full.startsWith(dir)) continue
+      if (!isSubPath(dir, full)) continue
       out.push({ name: name.split('/').pop() || name, rel: name, size: statSync(full).size })
     } catch {
       out.push({ name: name.split('/').pop() || name, rel: name, size: 0 })
@@ -872,7 +902,7 @@ function writeFiles(cfg: AppConfig, sessionId: string, files: ParsedFile[], isol
     if (!name) continue
     const rel = isolatePrefix ? `${safeName(isolatePrefix)}/${name}` : name
     const full = join(base, rel)
-    if (!full.startsWith(base)) continue
+    if (!isSubPath(base, full)) continue
     mkdirSync(dirname(full), { recursive: true })
     writeFileSync(full, f.content, 'utf-8')
     written.push(rel)
@@ -1042,8 +1072,9 @@ ${tail}`
 
 function safeReadArtifact(cfg: AppConfig, sessionId: string, rel: string): string {
   try {
-    const full = join(artifactsDir(cfg, sessionId), rel)
-    if (!full.startsWith(artifactsDir(cfg, sessionId))) return ''
+    const base = artifactsDir(cfg, sessionId)
+    const full = join(base, rel)
+    if (!isSubPath(base, full)) return ''
     return readFileSync(full, 'utf-8')
   } catch {
     return ''
@@ -1084,7 +1115,7 @@ export function editTask(
   if (!task) return false
   Object.assign(task, patch)
   saveWorkflows(cfg, sessionId, workflows)
-  emit('task:update', { sessionId, taskId, patch })
+  emit('task:update', { sessionId, workflowId, taskId, patch })
   return true
 }
 
@@ -1120,24 +1151,26 @@ async function runDirectTask(
   cfg: AppConfig,
   sessionId: string,
   instruction: string,
-  agent: Agent,
+  agents: Agent[],
   signal?: AbortSignal
 ): Promise<void> {
   const chatOnly = isChatOnlyInstruction(instruction)
+  const title = instruction.slice(0, 30)
+  const tasks: WorkflowTask[] = agents.map((agent, i) => ({
+    id: makeId(`t${i + 1}`),
+    title,
+    assigneeId: agent.id,
+    deps: [],
+    status: 'pending',
+    instruction,
+    chatOnly,
+    artifacts: []
+  }))
   const workflow: Workflow = {
     id: makeId('wf'),
     sessionId,
     goal: instruction,
-    tasks: [{
-      id: makeId('t'),
-      title: instruction.slice(0, 30),
-      assigneeId: agent.id,
-      deps: [],
-      status: 'pending',
-      instruction,
-      chatOnly,
-      artifacts: []
-    }],
+    tasks,
     status: 'running',
     createdAt: Date.now()
   }
@@ -1145,7 +1178,7 @@ async function runDirectTask(
   workflows.unshift(workflow)
   saveWorkflows(cfg, sessionId, workflows)
   emit('workflow:new', workflow)
-  systemMessage(cfg, sessionId, `已直接指派给 ${agent.name}`)
+  systemMessage(cfg, sessionId, `已直接指派给 ${agents.map((a) => a.name).join('、')}`)
   if (!signal?.aborted) {
     await executeWorkflow(cfg, sessionId, workflow.id, signal)
   }

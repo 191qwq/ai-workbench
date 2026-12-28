@@ -14,7 +14,8 @@ import {
   sessionDir,
   renameSession,
   readAgentMemory,
-  writeAgentMemory
+  writeAgentMemory,
+  isSubPath
 } from './session'
 import { initWorkflow, handleOwnerMessage, answerDecision, editTask, rerunTask, abortSession } from './workflow'
 import { testProvider } from './ai'
@@ -114,8 +115,9 @@ export function registerIpc(win: BrowserWindow): void {
   )
   ipcMain.handle('artifact:open', async (_e, sessionId: string, rel: string) => {
     const cfg = loadConfig()
-    const full = join(artifactsDir(cfg, sessionId), rel)
-    if (!full.startsWith(artifactsDir(cfg, sessionId))) return
+    const base = artifactsDir(cfg, sessionId)
+    const full = join(base, rel)
+    if (!isSubPath(base, full)) return
     await shell.openPath(full)
   })
 

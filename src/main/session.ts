@@ -1,11 +1,17 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync, readdirSync, rmSync } from 'fs'
-import { join, basename, sep } from 'path'
+import { join, basename, sep, resolve, relative, isAbsolute } from 'path'
 import type { AppConfig, SessionData, SessionMeta, Message, Workflow } from '../shared/types'
 import { sessionsRoot, memoryDir } from './config'
 
 const META = 'meta.json'
 const MESSAGES = 'messages.json'
 const WORKFLOWS = 'workflows.json'
+
+/** 检查目标路径是否严格位于基准目录内，防止同前缀目录绕过与路径穿越 */
+export function isSubPath(baseDir: string, targetPath: string): boolean {
+  const rel = relative(resolve(baseDir), resolve(targetPath))
+  return rel !== '' && rel !== '..' && !rel.startsWith('..' + sep) && !isAbsolute(rel)
+}
 
 export function sessionDir(cfg: AppConfig, sessionId: string): string {
   return join(sessionsRoot(cfg), sessionId)
@@ -49,7 +55,7 @@ export function deleteSession(cfg: AppConfig, sessionId: string): void {
   const dir = sessionDir(cfg, sessionId)
   // 只允许删除 sessionsRoot 下的直接子目录，防止路径穿越
   const root = sessionsRoot(cfg)
-  if (!dir.startsWith(root + sep) || basename(dir) !== sessionId) {
+  if (!isSubPath(root, dir) || basename(dir) !== sessionId) {
     throw new Error('非法会话路径')
   }
   if (existsSync(dir)) rmSync(dir, { recursive: true, force: true })
@@ -127,8 +133,9 @@ export function listArtifacts(cfg: AppConfig, sessionId: string): string[] {
 }
 
 export function readArtifact(cfg: AppConfig, sessionId: string, rel: string): string {
-  const full = join(artifactsDir(cfg, sessionId), rel)
-  if (!full.startsWith(artifactsDir(cfg, sessionId))) throw new Error('非法路径')
+  const base = artifactsDir(cfg, sessionId)
+  const full = join(base, rel)
+  if (!isSubPath(base, full)) throw new Error('非法路径')
   return readFileSync(full, 'utf-8')
 }
 

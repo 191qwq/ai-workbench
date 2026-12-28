@@ -9,7 +9,14 @@ import SettingsModal from './components/SettingsModal.vue'
 
 const api = window.api
 
-const config = ref<AppConfig>({ providers: [], agents: [], sessionsDir: 'sessions' })
+const config = ref<AppConfig>({
+  providers: [],
+  agents: [],
+  sessionsDir: 'sessions',
+  theme: 'dark',
+  backgroundImage: '',
+  backgroundFit: 'contain'
+})
 const sessions = ref<SessionMeta[]>([])
 const activeSessionId = ref('')
 const messages = ref<Message[]>([])
@@ -274,10 +281,17 @@ async function testProvider(p: Provider) {
   }
 }
 
+async function refreshArtifacts(sessionId = activeSessionId.value) {
+  if (!sessionId) return
+  const list = await api.artifact.list(sessionId)
+  if (sessionId === activeSessionId.value) artifacts.value = list
+}
+
 function setupListeners() {
   api.on.message((msg) => {
     if (msg.sessionId !== activeSessionId.value) return
     messages.value.push(msg)
+    if (msg.kind === 'artifact') void refreshArtifacts(msg.sessionId)
   })
   api.on.messageUpdate(({ sessionId, messageId, patch }) => {
     if (sessionId !== activeSessionId.value) return
@@ -300,6 +314,7 @@ function setupListeners() {
     if (sessionId !== activeSessionId.value) return
     const wf = workflows.value.find((x) => x.id === workflowId)
     if (wf) wf.status = status as Workflow['status']
+    if (status === 'done' || status === 'error') void refreshArtifacts(sessionId)
   })
   api.on.agentStatus(({ agentId, status }) => {
     agentStatus.value[agentId] = status

@@ -24,6 +24,8 @@ declare global {
         delete: (sessionId: string) => Promise<{ ok: boolean }>
         openFolder: (sessionId: string) => Promise<void>
         openArtifacts: (sessionId: string) => Promise<void>
+        openShared: (sessionId: string) => Promise<void>
+        openPrivate: (sessionId: string, agentId: string) => Promise<void>
       }
       artifact: {
         list: (sessionId: string) => Promise<string[]>

@@ -1,6 +1,6 @@
 import { BrowserWindow, ipcMain, shell, dialog } from 'electron'
 import { join, extname } from 'path'
-import { copyFileSync, existsSync, readFileSync } from 'fs'
+import { copyFileSync, existsSync, readFileSync, unlinkSync, mkdirSync } from 'fs'
 import type { AppConfig, WorkflowTask } from '../shared/types'
 import { loadConfig, saveConfig, backgroundImagePath } from './config'
 import {
@@ -9,6 +9,8 @@ import {
   loadSession,
   deleteSession,
   artifactsDir,
+  sharedDir,
+  privateDir,
   listArtifacts,
   readArtifact,
   sessionDir,
@@ -46,8 +48,15 @@ export function registerIpc(win: BrowserWindow): void {
     const name = `background${ext}`
     const dst = backgroundImagePath(name)
     try {
-      copyFileSync(src, dst)
       const cfg = loadConfig()
+      const prevName = cfg.backgroundImage
+      copyFileSync(src, dst)
+      if (prevName && prevName !== name) {
+        const prevFull = backgroundImagePath(prevName)
+        if (existsSync(prevFull)) {
+          try { unlinkSync(prevFull) } catch { /* 忽略清理失败 */ }
+        }
+      }
       cfg.backgroundImage = name
       saveConfig(cfg)
       return { name, dataUrl: toDataUrl(dst, ext) }
@@ -97,7 +106,23 @@ export function registerIpc(win: BrowserWindow): void {
   })
   ipcMain.handle('session:openArtifacts', async (_e, sessionId: string) => {
     const cfg = loadConfig()
-    await shell.openPath(artifactsDir(cfg, sessionId))
+    const dir = artifactsDir(cfg, sessionId)
+    mkdirSync(dir, { recursive: true })
+    await shell.openPath(dir)
+  })
+  ipcMain.handle('session:openShared', async (_e, sessionId: string) => {
+    const cfg = loadConfig()
+    const dir = sharedDir(cfg, sessionId)
+    mkdirSync(dir, { recursive: true })
+    await shell.openPath(dir)
+  })
+  ipcMain.handle('session:openPrivate', async (_e, sessionId: string, agentId: string) => {
+    const cfg = loadConfig()
+    const base = join(sessionDir(cfg, sessionId), 'private')
+    const dir = privateDir(cfg, sessionId, agentId)
+    if (!isSubPath(base, dir)) return
+    mkdirSync(dir, { recursive: true })
+    await shell.openPath(dir)
   })
 
   ipcMain.handle('artifact:list', (_e, sessionId: string) => listArtifacts(loadConfig(), sessionId))

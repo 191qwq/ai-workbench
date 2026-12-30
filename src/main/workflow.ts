@@ -3,7 +3,7 @@ import { writeFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSy
 import { join, dirname, extname } from 'path'
 import type { AppConfig, Agent, Message, Workflow, WorkflowTask, TaskStatus, TaskOutcome, DecisionPayload, PermissionMode, PendingGate } from '../shared/types'
 import { OWNER_ID } from '../shared/types'
-import { chat, chatJSON, isAbortError, type ChatMessage } from './ai'
+import { chat, chatStream, chatJSON, isAbortError, type ChatMessage } from './ai'
 import { getProvider, getAgent, getManager } from './config'
 import {
   artifactsDir,
@@ -297,24 +297,29 @@ async function clarifyGoal(cfg: AppConfig, sessionId: string, goal: string): Pro
   const fallback = `收到～动手前想先跟你确认一下：关于「${goal.slice(0, 60)}」，你大致想要什么样子？比如做成什么形式、需要哪些内容或产物、有没有特别的要求。回一句我就安排大家开工。`
 
   let question = fallback
+  let skipClarify = false
   try {
     const reply = await chat(
       provider,
       [
         {
           role: 'system',
-          content: `你是群聊里的 AI 群管家。群主刚说了一句话，你要在安排大家动手之前，先单独向群主确认需求。
-要求：
-- 用简短、自然的群聊口吻，只问 1-3 个最关键的问题，把「大致想要什么样子、什么形式、需要什么产物/风格」问清楚。
-- 不要自作主张假设要写代码或生成文件，不要替群主做决定。
-- 不要拆解任务、不要列步骤、不要带任务卡片，只发一条确认消息。
-- 不超过 120 字。`
+          content: `你是群聊里的 AI 群管家。群主刚说了一句话，你要判断是否需要在安排大家动手之前先向群主确认需求。
+规则：
+- 如果是简单纯聊天/打招呼/自我介绍（例如「大家好」「打个招呼」「你们聊聊」），或者群主的目标已经足够具体明确、可直接开工，直接只回复 <<<READY>>>，不要追问。
+- 如果目标过于模糊、缺少关键形式或要求（例如「帮我做个网页」「整理一下」），用简短、自然的群聊口吻问 1-3 个最关键的问题。
+- 不要自作主张假设要写代码或生成文件，不要拆解任务、不要列步骤，追问时不超过 120 字。`
         },
         { role: 'user', content: `群主说：${goal}` }
       ],
-      { temperature: 0.5, maxTokens: 220, signal: controller.signal }
+      { temperature: 0.4, maxTokens: 220, signal: controller.signal }
     )
-    if (reply.trim()) question = reply.trim()
+    const trimmed = reply.trim()
+    if (/^<<<READY>>>$/i.test(trimmed)) {
+      skipClarify = true
+    } else if (trimmed) {
+      question = trimmed
+    }
   } catch (e) {
     if (!isAbortError(e, controller.signal)) {
       log(`clarifyGoal 降级为默认问法：${e instanceof Error ? e.message : String(e)}`, 'warn')
@@ -328,6 +333,16 @@ async function clarifyGoal(cfg: AppConfig, sessionId: string, goal: string): Pro
   if (controller.signal.aborted) {
     endGen(sessionId, controller)
     setAgentStatus(manager.id, 'idle')
+    return
+  }
+
+  if (skipClarify) {
+    setPendingClarify(cfg, sessionId, undefined)
+    try {
+      await planWorkflow(cfg, sessionId, goal, controller.signal)
+    } finally {
+      endGen(sessionId, controller)
+    }
     return
   }
 
@@ -653,9 +668,66 @@ async function runTask(
     { role: 'user', content: buildTaskPrompt(cfg, sessionId, wf, task) }
   ]
 
+  const streamMsgId = makeId('msg')
+  let streamStarted = false
+  let lastEmit = 0
+  let lastPreview = ''
+  const streamCreatedAt = Date.now()
+
+  const emitStream = (raw: string) => {
+    const preview = stripStreamingProtocols(raw)
+    if (!preview) return
+    const now = Date.now()
+    if (!streamStarted) {
+      streamStarted = true
+      lastEmit = now
+      lastPreview = preview
+      emit('message:new', {
+        id: streamMsgId,
+        sessionId,
+        senderId: agent.id,
+        senderName: agent.name,
+        avatar: agent.avatar,
+        content: preview,
+        kind: 'text',
+        mentions: [],
+        timestamp: streamCreatedAt,
+        taskId
+      } satisfies Message)
+      return
+    }
+    if (preview !== lastPreview && now - lastEmit >= 80) {
+      lastEmit = now
+      lastPreview = preview
+      emit('message:update', {
+        sessionId,
+        messageId: streamMsgId,
+        patch: { content: preview }
+      })
+    }
+  }
+
+  const finalizeGateMessage = (gateMsg: Message) => {
+    appendMessage(cfg, sessionId, gateMsg)
+    if (streamStarted) {
+      emit('message:update', {
+        sessionId,
+        messageId: streamMsgId,
+        patch: {
+          content: gateMsg.content,
+          kind: gateMsg.kind,
+          mentions: gateMsg.mentions,
+          decision: gateMsg.decision
+        }
+      })
+    } else {
+      emit('message:new', gateMsg)
+    }
+  }
+
   try {
     if (signal?.aborted) return
-    const reply = await chat(provider, messages, { temperature: 0.7, signal })
+    const reply = await chatStream(provider, messages, { temperature: 0.7, signal }, emitStream)
     const parsed = parseArtifacts(reply)
     const decision = parseDecision(parsed.text)
     const outcome = parseOutcome(decision.text)
@@ -666,7 +738,7 @@ async function runTask(
 
     // 决策门禁：AI 中途请求群主拍板，任务转 blocked，等回答后带着答案重跑
     if (decision.request) {
-      const messageId = makeId('msg')
+      const messageId = streamStarted ? streamMsgId : makeId('msg')
       const gate: PendingGate = {
         sessionId, workflowId, taskId, agentId: agent.id, messageId,
         kind: 'decision',
@@ -676,7 +748,7 @@ async function runTask(
       setPendingGate(cfg, gate)
       patchTask(cfg, sessionId, workflowId, taskId, { status: 'blocked' })
       setAgentStatus(agent.id, 'idle')
-      pushMessage(cfg, {
+      finalizeGateMessage({
         id: messageId,
         sessionId,
         senderId: agent.id,
@@ -685,7 +757,7 @@ async function runTask(
         content: text || decision.request.question,
         kind: 'decision',
         mentions: [OWNER_ID],
-        timestamp: Date.now(),
+        timestamp: streamStarted ? streamCreatedAt : Date.now(),
         taskId,
         decision: {
           kind: 'decision', workflowId, taskId, agentId: agent.id,
@@ -697,7 +769,7 @@ async function runTask(
 
     // 权限审批：approve 档位写文件前先请群主批准，暂存待落盘内容
     if (permission === 'approve' && files.length) {
-      const messageId = makeId('msg')
+      const messageId = streamStarted ? streamMsgId : makeId('msg')
       const question = `「${agent.name}」准备写入 ${files.length} 个文件：${files.map((f) => safeName(f.name)).join('、')}。是否允许？`
       const options = ['允许写入', '拒绝写入', '再问一次']
       const gate: PendingGate = {
@@ -708,7 +780,7 @@ async function runTask(
       setPendingGate(cfg, gate)
       patchTask(cfg, sessionId, workflowId, taskId, { status: 'blocked' })
       setAgentStatus(agent.id, 'idle')
-      pushMessage(cfg, {
+      finalizeGateMessage({
         id: messageId,
         sessionId,
         senderId: agent.id,
@@ -717,7 +789,7 @@ async function runTask(
         content: question,
         kind: 'approval',
         mentions: [OWNER_ID],
-        timestamp: Date.now(),
+        timestamp: streamStarted ? streamCreatedAt : Date.now(),
         taskId,
         decision: { kind: 'approval', workflowId, taskId, agentId: agent.id, question, options }
       })
@@ -735,13 +807,89 @@ async function runTask(
       finishedAt: Date.now()
     })
     setAgentStatus(agent.id, 'idle')
-    finishTaskBroadcast(cfg, sessionId, agent, taskId, text, written, report)
+    if (streamStarted) {
+      const finalContent = text || (written.length ? '（无文字说明，产物已生成）' : '（已完成，无文字说明）')
+      appendMessage(cfg, sessionId, {
+        id: streamMsgId,
+        sessionId,
+        senderId: agent.id,
+        senderName: agent.name,
+        avatar: agent.avatar,
+        content: finalContent,
+        kind: 'text',
+        mentions: [],
+        timestamp: streamCreatedAt,
+        taskId,
+        report: report ?? undefined
+      })
+      emit('message:update', {
+        sessionId,
+        messageId: streamMsgId,
+        patch: { content: finalContent, report: report ?? undefined }
+      })
+      if (written.length) {
+        pushMessage(cfg, {
+          id: makeId('msg'),
+          sessionId,
+          senderId: agent.id,
+          senderName: agent.name,
+          avatar: agent.avatar,
+          content: `产物已落盘：${written.join('、')}`,
+          kind: 'artifact',
+          mentions: [],
+          timestamp: Date.now(),
+          taskId
+        })
+      }
+    } else {
+      finishTaskBroadcast(cfg, sessionId, agent, taskId, text, written, report)
+    }
   } catch (e) {
     if (isAbortError(e, signal)) {
+      if (streamStarted) {
+        const stoppedContent = `${lastPreview}\n\n（已由群主终止）`
+        appendMessage(cfg, sessionId, {
+          id: streamMsgId,
+          sessionId,
+          senderId: agent.id,
+          senderName: agent.name,
+          avatar: agent.avatar,
+          content: stoppedContent,
+          kind: 'text',
+          mentions: [],
+          timestamp: streamCreatedAt,
+          taskId
+        })
+        emit('message:update', {
+          sessionId,
+          messageId: streamMsgId,
+          patch: { content: stoppedContent }
+        })
+      }
       patchTask(cfg, sessionId, workflowId, taskId, { status: 'skipped', result: '已由群主终止', finishedAt: Date.now() })
       return
     }
     const msg = e instanceof Error ? e.message : String(e)
+    if (streamStarted) {
+      const errContent = `${lastPreview}\n\n（执行出错：${msg}）`
+      appendMessage(cfg, sessionId, {
+        id: streamMsgId,
+        sessionId,
+        senderId: agent.id,
+        senderName: agent.name,
+        avatar: agent.avatar,
+        content: errContent,
+        kind: 'text',
+        mentions: [],
+        timestamp: streamCreatedAt,
+        taskId
+      })
+      emit('message:update', {
+        sessionId,
+        messageId: streamMsgId,
+        patch: { content: errContent }
+      })
+    }
     patchTask(cfg, sessionId, workflowId, taskId, {
       status: 'error',
       result: msg,
@@ -1005,6 +1153,59 @@ function buildMemoryBlock(agent: Agent): string {
   return parts.length ? `\n\n${parts.join('\n\n')}` : ''
 }
 
+const TEXT_RESOURCE_EXTS = new Set([
+  '.md', '.txt', '.json', '.js', '.ts', '.mjs', '.cjs', '.jsx', '.tsx',
+  '.vue', '.html', '.htm', '.css', '.scss', '.less', '.csv', '.yaml',
+  '.yml', '.xml', '.sql', '.py', '.java', '.go', '.rs', '.sh', '.bat',
+  '.ps1', '.ini', '.toml', '.env', '.log', '.svg'
+])
+
+/** 安全读取资源库中的文本文件内容（跳过二进制与超限部分，防止路径穿越） */
+function buildResourceContext(dir: string, label: string, maxPerFile = 2500, maxTotal = 6000): string {
+  const names = listDirFiles(dir)
+  if (!names.length) return `${label}：（空）`
+  let used = 0
+  const entries: string[] = []
+  const skipped: string[] = []
+  for (const name of names) {
+    const full = join(dir, name)
+    if (!isSubPath(dir, full)) continue
+    let st
+    try { st = statSync(full) } catch { continue }
+    if (!st.isFile()) {
+      skipped.push(`${name}/`)
+      continue
+    }
+    const ext = extname(name).toLowerCase()
+    if (!TEXT_RESOURCE_EXTS.has(ext) && ext !== '') {
+      skipped.push(`${name}（非文本）`)
+      continue
+    }
+    if (used >= maxTotal) {
+      skipped.push(`${name}（超出总字数上限）`)
+      continue
+    }
+    try {
+      const raw = readFileSync(full, 'utf-8')
+      if (raw.includes('\u0000')) {
+        skipped.push(`${name}（二进制）`)
+        continue
+      }
+      const allow = Math.min(maxPerFile, maxTotal - used)
+      const snippet = raw.length > allow ? `${raw.slice(0, allow)}\n…（内容已截断）` : raw
+      used += snippet.length
+      entries.push(`--- ${name} ---\n${snippet}`)
+    } catch {
+      skipped.push(`${name}（读取失败）`)
+    }
+  }
+  const head = `${label}（共 ${names.length} 项：${names.join('、')}）`
+  const parts = [head]
+  if (entries.length) parts.push(entries.join('\n\n'))
+  if (skipped.length) parts.push(`（未内联：${skipped.join('、')}）`)
+  return parts.join('\n')
+}
+
 function buildWorkerSystemPrompt(
   cfg: AppConfig,
   sessionId: string,
@@ -1027,8 +1228,8 @@ function buildWorkerSystemPrompt(
   }
 
   const artifacts = listArtifacts(cfg, sessionId)
-  const shared = listDirFiles(sharedDir(cfg, sessionId))
-  const priv = listDirFiles(privateDir(cfg, sessionId, agent.id))
+  const sharedCtx = buildResourceContext(sharedDir(cfg, sessionId), '当前共享资源库')
+  const privCtx = buildResourceContext(privateDir(cfg, sessionId, agent.id), '你的私有库')
 
   const permNote = permission === 'read'
     ? '\n- 权限档位【只读】：你只能读取资料、用文字发言，禁止产出任何文件，也不要输出 <<<FILE:...>>> 标记。'
@@ -1051,7 +1252,7 @@ function buildWorkerSystemPrompt(
   return `你是群聊里的 AI 成员「${agent.name}」。
 你的职责：${agent.role}${memory}
 
-你在群里发言，同时可以产出文件。要写文件时，用下面的格式输出（每个文件一段）：
+你在群里发言，同时可以产出文件。要写文件时，用下面的格式输出（每个文件一段，结束标记独占一行）：
 
 <<<FILE:文件名.ext>>>
 文件内容
@@ -1064,8 +1265,10 @@ function buildWorkerSystemPrompt(
 - 不要声称写了文件却不给标记；要写就必须给完整内容。
 - 认真完成指令，产物要能直接用。${permNote}${gateProtocol}
 
-当前共享资源库文件：${shared.length ? shared.join('、') : '（空）'}
-你的私有库文件：${priv.length ? priv.join('、') : '（空）'}
+${sharedCtx}
+
+${privCtx}
+
 已有产物：${artifacts.length ? artifacts.join('、') : '（空）'}`
 }
 
@@ -1111,18 +1314,100 @@ function safeReadArtifact(cfg: AppConfig, sessionId: string, rel: string): strin
   }
 }
 
+/** 流式预览时隐藏协议标记段落，避免群聊气泡闪现原始 <<<FILE: / <<<DECISION: / <<<OUTCOME>>> */
+function stripStreamingProtocols(raw: string): string {
+  const markers = ['<<<FILE:', '<<<DECISION:', '<<<OUTCOME>>>']
+  let cut = raw.length
+  let hitFile = false
+  for (const m of markers) {
+    const idx = raw.indexOf(m)
+    if (idx !== -1 && idx < cut) {
+      cut = idx
+      hitFile = m === '<<<FILE:'
+    }
+  }
+  const visible = raw.slice(0, cut).trim()
+  if (visible) return visible
+  return hitFile ? '（正在生成文件…）' : ''
+}
+
 interface ParsedFile { name: string; content: string }
 
+/**
+ * 解析 AI 输出的产物段落：
+ * - 优先匹配独占一行的 <<<END>>> / <<<ENDFILE>>>，避免代码字符串里内嵌的 <<<END>>> 提前截断
+ * - 若有多个候选结束行，优先选紧接下一协议标记或文本末尾的边界
+ * - 同时兼容紧凑的单行形式 <<<FILE:a.txt>>>content<<<END>>>
+ */
 function parseArtifacts(reply: string): { text: string; files: ParsedFile[] } {
   const files: ParsedFile[] = []
-  const re = /<<<FILE:([^\n>]+)>>>\s*([\s\S]*?)\s*<<<END>>>/g
-  let m: RegExpExecArray | null
-  let text = reply
-  while ((m = re.exec(reply)) !== null) {
-    files.push({ name: m[1]!.trim(), content: m[2]! })
+  const textParts: string[] = []
+  const startRe = /<<<FILE:([^\n>]+)>>>/g
+  let cursor = 0
+
+  while (cursor < reply.length) {
+    startRe.lastIndex = cursor
+    const sm = startRe.exec(reply)
+    if (!sm) {
+      textParts.push(reply.slice(cursor))
+      break
+    }
+
+    const headerStart = sm.index
+    const bodyStart = sm.index + sm[0].length
+    const name = sm[1]!.trim()
+
+    // 在下一段 <<<FILE: 之前搜索结束标记
+    const nextFileIdx = reply.indexOf('<<<FILE:', bodyStart)
+    const searchLimit = nextFileIdx === -1 ? reply.length : nextFileIdx
+    const segment = reply.slice(bodyStart, searchLimit)
+
+    // 查找所有独占一行的结束标记
+    const lineEndRe = /(?:^|\r?\n)[ \t]*<<<END(?:FILE)?>>>[ \t]*(?=\r?\n|$)/g
+    let chosen: { start: number; end: number } | null = null
+    let lastStandalone: { start: number; end: number } | null = null
+    let lm: RegExpExecArray | null
+    while ((lm = lineEndRe.exec(segment)) !== null) {
+      const mStart = lm.index
+      const mEnd = lm.index + lm[0].length
+      lastStandalone = { start: mStart, end: mEnd }
+      const after = segment.slice(mEnd).trimStart()
+      if (
+        after === '' ||
+        after.startsWith('<<<DECISION:') ||
+        after.startsWith('<<<OUTCOME>>>') ||
+        after.startsWith('<<<FILE:')
+      ) {
+        chosen = lastStandalone
+        break
+      }
+    }
+    if (!chosen) chosen = lastStandalone
+
+    if (chosen) {
+      textParts.push(reply.slice(cursor, headerStart))
+      const rawContent = segment.slice(0, chosen.start).replace(/^\r?\n/, '').replace(/\r?\n$/, '')
+      files.push({ name, content: rawContent })
+      cursor = bodyStart + chosen.end
+      continue
+    }
+
+    // 兜底：兼容紧凑单行 <<<FILE:a.ext>>>内容<<<END>>>
+    const inlineEnd = segment.search(/<<<END(?:FILE)?>>>/)
+    if (inlineEnd !== -1) {
+      const endMatch = segment.slice(inlineEnd).match(/^<<<END(?:FILE)?>>>/)!
+      textParts.push(reply.slice(cursor, headerStart))
+      files.push({ name, content: segment.slice(0, inlineEnd).trim() })
+      cursor = bodyStart + inlineEnd + endMatch[0].length
+      continue
+    }
+
+    // 没有找到结束标记：原样保留，避免吞掉后续正文
+    textParts.push(reply.slice(cursor, bodyStart))
+    cursor = bodyStart
   }
-  text = reply.replace(re, '').trim()
-  return { text, files }
+
+  return { text: textParts.join('').trim(), files }
 }
 
 function listDirFiles(dir: string): string[] {

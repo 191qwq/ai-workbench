@@ -31,7 +31,10 @@ const api = {
       ipcRenderer.invoke('session:rename', sessionId, title),
     delete: (sessionId: string): Promise<{ ok: boolean }> => ipcRenderer.invoke('session:delete', sessionId),
     openFolder: (sessionId: string): Promise<void> => ipcRenderer.invoke('session:openFolder', sessionId),
-    openArtifacts: (sessionId: string): Promise<void> => ipcRenderer.invoke('session:openArtifacts', sessionId)
+    openArtifacts: (sessionId: string): Promise<void> => ipcRenderer.invoke('session:openArtifacts', sessionId),
+    openShared: (sessionId: string): Promise<void> => ipcRenderer.invoke('session:openShared', sessionId),
+    openPrivate: (sessionId: string, agentId: string): Promise<void> =>
+      ipcRenderer.invoke('session:openPrivate', sessionId, agentId)
   },
   artifact: {
     list: (sessionId: string): Promise<string[]> => ipcRenderer.invoke('artifact:list', sessionId),

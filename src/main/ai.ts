@@ -85,6 +85,130 @@ export async function chat(
   }
 }
 
+/**
+ * 流式调用 OpenAI 兼容的 /chat/completions 接口（SSE）。
+ * 若服务端不支持流式或直接返回普通 JSON，则自动降级为一次性结果。
+ */
+export async function chatStream(
+  provider: Provider,
+  messages: ChatMessage[],
+  options: ChatOptions = {},
+  onChunk?: (accumulated: string) => void
+): Promise<string> {
+  if (!provider.baseURL) throw new Error(`[${provider.name}] baseURL 未配置`)
+  if (!provider.apiKey && provider.preset !== 'ollama') {
+    throw new Error(`[${provider.name}] API Key 未配置`)
+  }
+
+  const base = provider.baseURL.replace(/\/+$/, '')
+  const url = base.endsWith('/chat/completions') ? base : `${base}/chat/completions`
+
+  const body: Record<string, unknown> = {
+    model: provider.model,
+    messages,
+    temperature: options.temperature ?? 0.7,
+    stream: true
+  }
+  if (options.maxTokens) body['max_tokens'] = options.maxTokens
+
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    Accept: 'text/event-stream'
+  }
+  if (provider.apiKey) headers['Authorization'] = `Bearer ${provider.apiKey}`
+
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 120000)
+  const onAbort = () => controller.abort()
+  if (options.signal) {
+    if (options.signal.aborted) controller.abort()
+    else options.signal.addEventListener('abort', onAbort, { once: true })
+  }
+
+  let fallback = false
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+      signal: controller.signal
+    })
+
+    if (!res.ok) {
+      const text = await res.text()
+      let detail = text
+      try {
+        const j = JSON.parse(text)
+        detail = j?.error?.message ?? j?.message ?? text
+      } catch {
+        /* 原样返回 */
+      }
+      if (/stream|unsupported|400/i.test(`${res.status} ${detail}`)) {
+        fallback = true
+      } else {
+        throw new Error(`[${provider.name}] HTTP ${res.status}: ${detail}`)
+      }
+    } else {
+      const contentType = res.headers.get('content-type') || ''
+      if (contentType.includes('application/json') || !res.body) {
+        const text = await res.text()
+        const json = JSON.parse(text)
+        const content = json?.choices?.[0]?.message?.content
+        if (typeof content !== 'string') {
+          throw new Error(`[${provider.name}] 响应格式异常：${text.slice(0, 300)}`)
+        }
+        onChunk?.(content)
+        return content
+      }
+
+      const reader = res.body.getReader()
+      const decoder = new TextDecoder()
+      let buffer = ''
+      let full = ''
+
+      const handleLines = (chunk: string) => {
+        buffer += chunk
+        const lines = buffer.split(/\r?\n/)
+        buffer = lines.pop() ?? ''
+        for (const line of lines) {
+          const trimmed = line.trim()
+          if (!trimmed.startsWith('data:')) continue
+          const data = trimmed.slice(5).trim()
+          if (!data || data === '[DONE]') continue
+          try {
+            const j = JSON.parse(data)
+            const delta = j?.choices?.[0]?.delta?.content
+            if (typeof delta === 'string' && delta) {
+              full += delta
+              onChunk?.(full)
+            }
+          } catch {
+            /* 忽略不完整或非 JSON 的 SSE 注释行 */
+          }
+        }
+      }
+
+      while (true) {
+        const { value, done } = await reader.read()
+        if (done) break
+        handleLines(decoder.decode(value, { stream: true }))
+      }
+      handleLines(decoder.decode() + '\n')
+      return full
+    }
+  } finally {
+    clearTimeout(timer)
+    options.signal?.removeEventListener('abort', onAbort)
+  }
+
+  if (fallback) {
+    const content = await chat(provider, messages, options)
+    onChunk?.(content)
+    return content
+  }
+  return ''
+}
+
 /** 让模型输出 JSON，并做容错解析（去掉 ```json 包裹） */
 export async function chatJSON<T>(
   provider: Provider,

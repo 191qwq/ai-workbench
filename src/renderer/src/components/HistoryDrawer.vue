@@ -72,8 +72,11 @@ function onClose() {
           :class="{ mine: m.senderId === 'owner' }"
           @click="pick(m.id)"
         >
+          <span class="hi-meta">
+            <span class="hi-who">{{ m.senderName }}</span>
+            <span class="hi-time">{{ new Date(m.timestamp).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }) }}</span>
+          </span>
           <span class="hi-text">{{ m.content }}</span>
-          <span class="hi-dash">—</span>
         </button>
       </div>
     </div>

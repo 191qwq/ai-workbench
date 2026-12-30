@@ -78,9 +78,14 @@ export function sessionsRoot(cfg: AppConfig): string {
   return isAbsolute(p) || /^[a-zA-Z]:[\\/]/.test(p) ? p : resolve(projectRoot(), p)
 }
 
-/** 跨会话记忆根目录：<数据根>/memory/<agentId>/{SOUL.md,MEMORY.md} */
+/** 跨会话记忆根目录：<数据根>/memory */
+export function memoryRoot(): string {
+  return join(projectRoot(), 'memory')
+}
+
+/** 单个 AI 的跨会话记忆目录：<数据根>/memory/<agentId>/{SOUL.md,MEMORY.md} */
 export function memoryDir(agentId: string): string {
-  return join(projectRoot(), 'memory', agentId)
+  return join(memoryRoot(), agentId)
 }
 
 export function getProvider(cfg: AppConfig, id: string): Provider | undefined {

@@ -27,7 +27,6 @@ const focusAgent = ref<string | null>(props.focusAgentId ?? null)
 const bgStyle = computed(() =>
   props.bgDataUrl ? { backgroundImage: `url("${props.bgDataUrl}")` } : {}
 )
-const editingAgent = ref<string | null>(null)
 const showEmoji = ref<string | null>(null)
 const memoryOpen = ref<string | null>(null)
 const soulText = ref('')
@@ -75,7 +74,24 @@ function addProvider() {
     model: ''
   })
 }
-function removeProvider(i: number) { draft.value.providers.splice(i, 1) }
+function removeProvider(i: number) {
+  if (draft.value.providers.length <= 1) {
+    window.alert('至少保留一个模型 API')
+    return
+  }
+  const target = draft.value.providers[i]
+  if (!target) return
+  const usedBy = draft.value.agents.filter((a) => a.providerId === target.id)
+  if (usedBy.length) {
+    const names = usedBy.map((a) => a.name).join('、')
+    if (!window.confirm(`API「${target.name}」正被「${names}」使用，删除后将自动切换为第一个可用 API，确定删除吗？`)) {
+      return
+    }
+  }
+  draft.value.providers.splice(i, 1)
+  const fallbackId = draft.value.providers[0]!.id
+  for (const a of usedBy) a.providerId = fallbackId
+}
 function applyPreset(p: Provider, key: ProviderPreset) {
   const pre = presets.find((x) => x.key === key)
   if (!pre) return
@@ -99,7 +115,16 @@ function addAgent() {
     permission: 'full'
   })
 }
-function removeAgent(i: number) { draft.value.agents.splice(i, 1) }
+function removeAgent(i: number) {
+  if (draft.value.agents.length <= 1) {
+    window.alert('至少保留一个 AI 成员')
+    return
+  }
+  const [removed] = draft.value.agents.splice(i, 1)
+  if (removed?.isManager && !draft.value.agents.some((a) => a.isManager) && draft.value.agents.length) {
+    draft.value.agents[0]!.isManager = true
+  }
+}
 function setManager(agent: Agent) {
   for (const a of draft.value.agents) a.isManager = a.id === agent.id
 }
@@ -109,6 +134,14 @@ function pickAvatar(a: Agent, e: string) {
 }
 
 function save() {
+  if (draft.value.agents.length && !draft.value.agents.some((a) => a.isManager)) {
+    draft.value.agents[0]!.isManager = true
+  }
+  const fallbackProviderId = draft.value.providers[0]?.id ?? ''
+  const validProviderIds = new Set(draft.value.providers.map((p) => p.id))
+  for (const a of draft.value.agents) {
+    if (!validProviderIds.has(a.providerId)) a.providerId = fallbackProviderId
+  }
   emit('save', JSON.parse(JSON.stringify(draft.value)))
 }
 

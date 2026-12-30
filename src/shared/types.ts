@@ -113,6 +113,26 @@ export interface SessionData {
   workflows: Workflow[]
 }
 
+/** 任务级决策/审批门禁（持久化到会话目录 state.json，重启不丢失） */
+export interface PendingGate {
+  sessionId: string
+  workflowId: string
+  taskId: string
+  agentId: string
+  messageId: string
+  kind: 'decision' | 'approval'
+  question: string
+  options: string[]
+  files?: Array<{ name: string; content: string }>
+  text?: string
+  isolate?: boolean
+}
+
+export interface SessionState {
+  pendingClarify?: string
+  pendingGates: Record<string, PendingGate>
+}
+
 // 主进程推送给渲染进程的事件
 export interface IpcEvents {
   'message:new': Message

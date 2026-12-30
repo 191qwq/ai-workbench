@@ -17,7 +17,7 @@ import {
   writeAgentMemory,
   isSubPath
 } from './session'
-import { initWorkflow, handleOwnerMessage, answerDecision, editTask, rerunTask, abortSession } from './workflow'
+import { initWorkflow, handleOwnerMessage, answerDecision, editTask, rerunTask, abortSession, isGenerating } from './workflow'
 import { testProvider } from './ai'
 import type { Provider } from '../shared/types'
 
@@ -32,15 +32,6 @@ const MIME: Record<string, string> = {
 
 export function registerIpc(win: BrowserWindow): void {
   initWorkflow(win)
-
-  // 窗口控制（标题栏三个圆点）
-  ipcMain.handle('win:close', () => win.close())
-  ipcMain.handle('win:minimize', () => win.minimize())
-  ipcMain.handle('win:toggleMaximize', () => {
-    if (win.isMaximized()) win.unmaximize()
-    else win.maximize()
-    return win.isMaximized()
-  })
 
   // 背景图：从文件夹选一张，复制到 userData 下返回 dataURL
   ipcMain.handle('appearance:pickBackground', async () => {
@@ -143,6 +134,8 @@ export function registerIpc(win: BrowserWindow): void {
     abortSession(loadConfig(), sessionId)
     return { ok: true }
   })
+
+  ipcMain.handle('chat:isGenerating', (_e, sessionId: string) => isGenerating(sessionId))
 
   // 点决策/审批卡片：带 taskId 精确匹配门禁
   ipcMain.handle('decision:answer', async (_e, sessionId: string, taskId: string, answer: string) => {

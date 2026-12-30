@@ -1,7 +1,7 @@
 import { BrowserWindow } from 'electron'
 import { writeFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync } from 'fs'
 import { join, dirname, extname } from 'path'
-import type { AppConfig, Agent, Message, Workflow, WorkflowTask, TaskStatus, TaskOutcome, DecisionPayload, PermissionMode } from '../shared/types'
+import type { AppConfig, Agent, Message, Workflow, WorkflowTask, TaskStatus, TaskOutcome, DecisionPayload, PermissionMode, PendingGate } from '../shared/types'
 import { OWNER_ID } from '../shared/types'
 import { chat, chatJSON, isAbortError, type ChatMessage } from './ai'
 import { getProvider, getAgent, getManager } from './config'
@@ -14,6 +14,8 @@ import {
   saveWorkflows,
   listArtifacts,
   loadSession,
+  loadSessionState,
+  saveSessionState,
   renameSession,
   readAgentMemory,
   ensureAgentSoul,
@@ -26,26 +28,47 @@ let win: BrowserWindow | null = null
 const running = new Set<string>()
 /** 每个会话当前的生成控制器，用于随时终止 */
 const controllers = new Map<string, AbortController>()
-/** 等待群主确认需求的会话：记录原始目标（开场澄清） */
-const pendingClarify = new Map<string, string>()
-/** 任务级决策门禁：key = sessionId:taskId，等待群主拍板 */
-interface PendingGate {
-  sessionId: string
-  workflowId: string
-  taskId: string
-  agentId: string
-  messageId: string
-  kind: 'decision' | 'approval'
-  question: string
-  options: string[]
-  /** approval 时暂存待落盘的文件与已生成的文字 */
-  files?: Array<{ name: string; content: string }>
-  text?: string
-  isolate?: boolean
-  /** decision 时保存原任务上下文，回答后带着答案重新执行 */
+
+export function isGenerating(sessionId: string): boolean {
+  return controllers.has(sessionId)
 }
-const pendingGates = new Map<string, PendingGate>()
-function gateKey(sessionId: string, taskId: string): string { return `${sessionId}:${taskId}` }
+
+function getPendingClarify(cfg: AppConfig, sessionId: string): string | undefined {
+  return loadSessionState(cfg, sessionId).pendingClarify
+}
+
+function setPendingClarify(cfg: AppConfig, sessionId: string, goal: string | undefined): void {
+  const state = loadSessionState(cfg, sessionId)
+  if (goal === undefined) delete state.pendingClarify
+  else state.pendingClarify = goal
+  saveSessionState(cfg, sessionId, state)
+}
+
+function listPendingGates(cfg: AppConfig, sessionId: string): PendingGate[] {
+  return Object.values(loadSessionState(cfg, sessionId).pendingGates)
+}
+
+function getPendingGate(cfg: AppConfig, sessionId: string, taskId: string): PendingGate | undefined {
+  return loadSessionState(cfg, sessionId).pendingGates[taskId]
+}
+
+function setPendingGate(cfg: AppConfig, gate: PendingGate): void {
+  const state = loadSessionState(cfg, gate.sessionId)
+  state.pendingGates[gate.taskId] = gate
+  saveSessionState(cfg, gate.sessionId, state)
+}
+
+function deletePendingGate(cfg: AppConfig, sessionId: string, taskId: string): void {
+  const state = loadSessionState(cfg, sessionId)
+  if (taskId in state.pendingGates) {
+    delete state.pendingGates[taskId]
+    saveSessionState(cfg, sessionId, state)
+  }
+}
+
+function clearPendingState(cfg: AppConfig, sessionId: string): void {
+  saveSessionState(cfg, sessionId, { pendingGates: {} })
+}
 
 export function initWorkflow(window: BrowserWindow): void {
   win = window
@@ -103,10 +126,7 @@ export function abortSession(cfg: AppConfig, sessionId: string): void {
     }
   }
   if (changed) saveWorkflows(cfg, sessionId, workflows)
-  pendingClarify.delete(sessionId)
-  for (const [k, g] of pendingGates) {
-    if (g.sessionId === sessionId) pendingGates.delete(k)
-  }
+  clearPendingState(cfg, sessionId)
   for (const a of cfg.agents) setAgentStatus(a.id, 'idle')
   systemMessage(cfg, sessionId, '已终止本次生成')
 }
@@ -208,7 +228,7 @@ export async function handleOwnerMessage(
 
   // 最高优先：若某任务正在等待群主拍板/批准，这条消息视为对该门禁的回答
   // 点卡片走 answerDecision 精确匹配；自由打字时若仅有一个等待门禁则兜底回答它
-  const gates = [...pendingGates.values()].filter((g) => g.sessionId === sessionId)
+  const gates = listPendingGates(cfg, sessionId)
   if (gates.length === 1) {
     await answerGate(cfg, gates[0]!, content)
     return
@@ -237,9 +257,9 @@ export async function handleOwnerMessage(
   }
 
   // 若上一轮管家已询问需求，这条消息视为群主的回答，合并后正式拆解执行
-  const askedGoal = pendingClarify.get(sessionId)
+  const askedGoal = getPendingClarify(cfg, sessionId)
   if (askedGoal !== undefined) {
-    pendingClarify.delete(sessionId)
+    setPendingClarify(cfg, sessionId, undefined)
     const mergedGoal = `${askedGoal}\n\n群主补充要求：${content}`
     const controller = beginGen(sessionId)
     try {
@@ -311,7 +331,7 @@ async function clarifyGoal(cfg: AppConfig, sessionId: string, goal: string): Pro
     return
   }
 
-  pendingClarify.set(sessionId, goal)
+  setPendingClarify(cfg, sessionId, goal)
   pushMessage(cfg, {
     id: makeId('msg'),
     sessionId,
@@ -380,13 +400,23 @@ ${agentList || '- （暂无成员，可创建通用任务）'}
       { temperature: 0.3, signal }
     )
 
+    const validAssigneeIds = new Set(
+      (availableAgents.length ? availableAgents : cfg.agents).map((a) => a.id)
+    )
+    const fallbackAssigneeId = (availableAgents[0] ?? cfg.agents[0])?.id ?? 'coder'
+
     const tasks: WorkflowTask[] = (result.tasks ?? []).map((t, i) => {
       const outputHint = typeof t['outputHint'] === 'string' ? t['outputHint'].trim() : ''
       const chatOnly = t['chatOnly'] === true || (t['chatOnly'] !== false && !outputHint)
+      const rawAssignee = typeof t['assigneeId'] === 'string' ? t['assigneeId'].trim() : ''
+      const assigneeId = validAssigneeIds.has(rawAssignee) ? rawAssignee : fallbackAssigneeId
+      if (rawAssignee && assigneeId !== rawAssignee) {
+        log(`planWorkflow 任务「${String(t['title'] ?? i + 1)}」执行者 ${rawAssignee} 无效或为管家，已回退为 ${assigneeId}`, 'warn')
+      }
       return {
         id: typeof t['id'] === 'string' ? t['id'] : `t${i + 1}`,
         title: String(t['title'] ?? `任务 ${i + 1}`),
-        assigneeId: typeof t['assigneeId'] === 'string' ? t['assigneeId'] : 'coder',
+        assigneeId,
         deps: Array.isArray(t['dependsOn']) ? (t['dependsOn'] as unknown[]).map(String) : [],
         status: 'pending' as TaskStatus,
         instruction: String(t['instruction'] ?? goal),
@@ -643,7 +673,7 @@ async function runTask(
         question: decision.request.question,
         options: decision.request.options
       }
-      pendingGates.set(gateKey(sessionId, taskId), gate)
+      setPendingGate(cfg, gate)
       patchTask(cfg, sessionId, workflowId, taskId, { status: 'blocked' })
       setAgentStatus(agent.id, 'idle')
       pushMessage(cfg, {
@@ -675,7 +705,7 @@ async function runTask(
         kind: 'approval', question, options,
         files, text, isolate: parallel
       }
-      pendingGates.set(gateKey(sessionId, taskId), gate)
+      setPendingGate(cfg, gate)
       patchTask(cfg, sessionId, workflowId, taskId, { status: 'blocked' })
       setAgentStatus(agent.id, 'idle')
       pushMessage(cfg, {
@@ -731,7 +761,7 @@ export async function answerDecision(
   taskId: string,
   answer: string
 ): Promise<void> {
-  const gate = pendingGates.get(gateKey(sessionId, taskId))
+  const gate = getPendingGate(cfg, sessionId, taskId)
   if (!gate) {
     systemMessage(cfg, sessionId, '该决策已处理或已失效，请查看最新卡片')
     return
@@ -786,7 +816,7 @@ async function answerGate(cfg: AppConfig, gate: PendingGate, answer: string): Pr
       return
     }
 
-    pendingGates.delete(gateKey(gate.sessionId, gate.taskId))
+    deletePendingGate(cfg, gate.sessionId, gate.taskId)
     updateMessage(cfg, gate.sessionId, gate.messageId, {
       decision: {
         kind: gate.kind,
@@ -824,7 +854,7 @@ async function answerGate(cfg: AppConfig, gate: PendingGate, answer: string): Pr
     if (agent) setAgentStatus(agent.id, 'idle')
   } else {
     // 决策门禁：把群主回答写进任务上下文，重新执行
-    pendingGates.delete(gateKey(gate.sessionId, gate.taskId))
+    deletePendingGate(cfg, gate.sessionId, gate.taskId)
     updateMessage(cfg, gate.sessionId, gate.messageId, {
       decision: {
         kind: gate.kind,
@@ -1130,6 +1160,7 @@ export async function rerunTask(
   const wf = workflows.find((w) => w.id === workflowId)
   const task = wf?.tasks.find((t) => t.id === taskId)
   if (!wf || !task) return
+  deletePendingGate(cfg, sessionId, taskId)
   patchTask(cfg, sessionId, workflowId, taskId, { status: 'pending' })
   const controller = beginGen(sessionId)
   try {

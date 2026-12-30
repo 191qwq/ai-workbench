@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, onUnmounted } from 'vue'
 import type { AppConfig, Message, SessionData, SessionMeta, Workflow, WorkflowTask, Agent, Provider } from '../../shared/types'
 import MemberPanel from './components/MemberPanel.vue'
 import ChatPanel from './components/ChatPanel.vue'
@@ -107,13 +107,18 @@ async function refreshSessions() {
 
 async function selectSession(id: string) {
   activeSessionId.value = id
-  generating.value = false
-  const data = await api.session.get(id)
+  const [data, list, active] = await Promise.all([
+    api.session.get(id),
+    api.artifact.list(id),
+    api.chat.isGenerating(id)
+  ])
+  if (activeSessionId.value !== id) return
   if (data) {
     messages.value = data.messages
     workflows.value = data.workflows
   }
-  artifacts.value = await api.artifact.list(id)
+  artifacts.value = list
+  generating.value = active
 }
 
 async function newSession() {
@@ -287,49 +292,53 @@ async function refreshArtifacts(sessionId = activeSessionId.value) {
   if (sessionId === activeSessionId.value) artifacts.value = list
 }
 
+const unsubs: Array<() => void> = []
+
 function setupListeners() {
-  api.on.message((msg) => {
-    if (msg.sessionId !== activeSessionId.value) return
-    messages.value.push(msg)
-    if (msg.kind === 'artifact') void refreshArtifacts(msg.sessionId)
-  })
-  api.on.messageUpdate(({ sessionId, messageId, patch }) => {
-    if (sessionId !== activeSessionId.value) return
-    const m = messages.value.find((x) => x.id === messageId)
-    if (m) Object.assign(m, patch)
-  })
-  api.on.taskUpdate(({ sessionId, workflowId, taskId, patch }) => {
-    if (sessionId !== activeSessionId.value) return
-    const wf = workflows.value.find((x) => x.id === workflowId)
-    if (wf) {
-      const t = wf.tasks.find((x) => x.id === taskId)
-      if (t) Object.assign(t, patch)
-    }
-  })
-  api.on.workflowNew((wf) => {
-    if (wf.sessionId !== activeSessionId.value) return
-    workflows.value.unshift(wf)
-  })
-  api.on.workflowUpdate(({ sessionId, workflowId, status }) => {
-    if (sessionId !== activeSessionId.value) return
-    const wf = workflows.value.find((x) => x.id === workflowId)
-    if (wf) wf.status = status as Workflow['status']
-    if (status === 'done' || status === 'error') void refreshArtifacts(sessionId)
-  })
-  api.on.agentStatus(({ agentId, status }) => {
-    agentStatus.value[agentId] = status
-  })
-  api.on.log(({ level, text }) => {
-    if (level === 'error') showToast(text.slice(0, 80))
-  })
-  api.on.genState(({ sessionId, active }) => {
-    if (sessionId === activeSessionId.value) generating.value = active
-  })
-  api.on.sessionRenamed(({ sessionId, title }) => {
-    const s = sessions.value.find((x) => x.id === sessionId)
-    if (s) s.title = title
-  })
-  api.on.openSettings((tab) => openSettings(tab || 'api'))
+  unsubs.push(
+    api.on.message((msg) => {
+      if (msg.sessionId !== activeSessionId.value) return
+      messages.value.push(msg)
+      if (msg.kind === 'artifact') void refreshArtifacts(msg.sessionId)
+    }),
+    api.on.messageUpdate(({ sessionId, messageId, patch }) => {
+      if (sessionId !== activeSessionId.value) return
+      const m = messages.value.find((x) => x.id === messageId)
+      if (m) Object.assign(m, patch)
+    }),
+    api.on.taskUpdate(({ sessionId, workflowId, taskId, patch }) => {
+      if (sessionId !== activeSessionId.value) return
+      const wf = workflows.value.find((x) => x.id === workflowId)
+      if (wf) {
+        const t = wf.tasks.find((x) => x.id === taskId)
+        if (t) Object.assign(t, patch)
+      }
+    }),
+    api.on.workflowNew((wf) => {
+      if (wf.sessionId !== activeSessionId.value) return
+      workflows.value.unshift(wf)
+    }),
+    api.on.workflowUpdate(({ sessionId, workflowId, status }) => {
+      if (sessionId !== activeSessionId.value) return
+      const wf = workflows.value.find((x) => x.id === workflowId)
+      if (wf) wf.status = status as Workflow['status']
+      if (status === 'done' || status === 'error') void refreshArtifacts(sessionId)
+    }),
+    api.on.agentStatus(({ agentId, status }) => {
+      agentStatus.value[agentId] = status
+    }),
+    api.on.log(({ level, text }) => {
+      if (level === 'error') showToast(text.slice(0, 80))
+    }),
+    api.on.genState(({ sessionId, active }) => {
+      if (sessionId === activeSessionId.value) generating.value = active
+    }),
+    api.on.sessionRenamed(({ sessionId, title }) => {
+      const s = sessions.value.find((x) => x.id === sessionId)
+      if (s) s.title = title
+    }),
+    api.on.openSettings((tab) => openSettings(tab || 'api'))
+  )
 }
 
 onMounted(async () => {
@@ -343,6 +352,10 @@ onMounted(async () => {
   } else {
     await newSession()
   }
+})
+
+onUnmounted(() => {
+  for (const off of unsubs.splice(0)) off()
 })
 </script>
 

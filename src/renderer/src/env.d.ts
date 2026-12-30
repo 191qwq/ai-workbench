@@ -9,11 +9,6 @@ declare global {
         get: () => Promise<AppConfig>
         save: (cfg: AppConfig) => Promise<{ ok: boolean }>
       }
-      win: {
-        close: () => Promise<void>
-        minimize: () => Promise<void>
-        toggleMaximize: () => Promise<boolean>
-      }
       appearance: {
         pickBackground: () => Promise<{ name: string; dataUrl: string } | null>
         getBackground: () => Promise<string | null>
@@ -38,6 +33,7 @@ declare global {
       chat: {
         send: (sessionId: string, content: string, mentions: string[], mode: 'manager' | 'direct') => Promise<void>
         abort: (sessionId: string) => Promise<{ ok: boolean }>
+        isGenerating: (sessionId: string) => Promise<boolean>
       }
       task: {
         edit: (sessionId: string, workflowId: string, taskId: string, patch: Partial<WorkflowTask>) => Promise<boolean>
@@ -54,16 +50,16 @@ declare global {
         save: (agentId: string, which: 'SOUL' | 'MEMORY', content: string) => Promise<{ ok: boolean }>
       }
       on: {
-        message: (cb: (msg: Message) => void) => void
-        messageUpdate: (cb: (p: { sessionId: string; messageId: string; patch: Partial<Message> }) => void) => void
-        taskUpdate: (cb: (p: { sessionId: string; workflowId: string; taskId: string; patch: Partial<WorkflowTask> }) => void) => void
-        workflowNew: (cb: (wf: Workflow) => void) => void
-        workflowUpdate: (cb: (p: { sessionId: string; workflowId: string; status: string }) => void) => void
-        agentStatus: (cb: (p: { agentId: string; status: string }) => void) => void
-        log: (cb: (p: { level: string; text: string }) => void) => void
-        genState: (cb: (p: { sessionId: string; active: boolean }) => void) => void
-        sessionRenamed: (cb: (p: { sessionId: string; title: string }) => void) => void
-        openSettings: (cb: (tab?: string) => void) => void
+        message: (cb: (msg: Message) => void) => () => void
+        messageUpdate: (cb: (p: { sessionId: string; messageId: string; patch: Partial<Message> }) => void) => () => void
+        taskUpdate: (cb: (p: { sessionId: string; workflowId: string; taskId: string; patch: Partial<WorkflowTask> }) => void) => () => void
+        workflowNew: (cb: (wf: Workflow) => void) => () => void
+        workflowUpdate: (cb: (p: { sessionId: string; workflowId: string; status: string }) => void) => () => void
+        agentStatus: (cb: (p: { agentId: string; status: string }) => void) => () => void
+        log: (cb: (p: { level: string; text: string }) => void) => () => void
+        genState: (cb: (p: { sessionId: string; active: boolean }) => void) => () => void
+        sessionRenamed: (cb: (p: { sessionId: string; title: string }) => void) => () => void
+        openSettings: (cb: (tab?: string) => void) => () => void
       }
     }
   }

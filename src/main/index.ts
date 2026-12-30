@@ -70,7 +70,7 @@ function buildMenu(win: BrowserWindow) {
               type: 'info',
               title: '关于',
               message: 'AI 群工作台',
-              detail: '你当群主，AI 当群友。\n版本 0.1.0'
+              detail: `你当群主，AI 当群友。\n版本 ${app.getVersion()}`
             })
           }
         }
@@ -100,7 +100,14 @@ function createWindow() {
   registerIpc(win)
 
   win.webContents.setWindowOpenHandler(({ url }) => {
-    shell.openExternal(url)
+    try {
+      const parsed = new URL(url)
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        shell.openExternal(url)
+      }
+    } catch {
+      /* 忽略非法 URL */
+    }
     return { action: 'deny' }
   })
 

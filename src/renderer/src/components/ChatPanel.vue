@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref, nextTick, watch, onMounted, onUnmounted } from 'vue'
 import type { Message, Agent, Workflow, DecisionPayload } from '../../../shared/types'
+import { renderMarkdown } from '../utils/markdown'
 
 const props = defineProps<{
   sessionId: string
@@ -29,18 +30,35 @@ const mode = ref<'manager' | 'direct'>('manager')
 const showMention = ref(false)
 const scrollEl = ref<HTMLElement | null>(null)
 const mentionWrap = ref<HTMLElement | null>(null)
+const nearBottom = ref(true)
 
 function onDocClick(e: MouseEvent) {
   if (showMention.value && mentionWrap.value && !mentionWrap.value.contains(e.target as Node)) {
     showMention.value = false
   }
 }
+function onScroll() {
+  const el = scrollEl.value
+  if (!el) return
+  nearBottom.value = el.scrollHeight - el.scrollTop - el.clientHeight < 120
+}
+function scrollToBottom(force = false) {
+  if (!force && !nearBottom.value) return
+  nextTick(() => {
+    if (scrollEl.value) scrollEl.value.scrollTop = scrollEl.value.scrollHeight
+  })
+}
 onMounted(() => document.addEventListener('mousedown', onDocClick))
 onUnmounted(() => document.removeEventListener('mousedown', onDocClick))
 
+watch(() => props.sessionId, () => {
+  nearBottom.value = true
+  scrollToBottom(true)
+})
+watch(() => props.messages.length, () => scrollToBottom(false))
 watch(
-  () => props.messages.length,
-  () => nextTick(() => { if (scrollEl.value) scrollEl.value.scrollTop = scrollEl.value.scrollHeight })
+  () => props.messages[props.messages.length - 1]?.content,
+  () => scrollToBottom(false)
 )
 
 function toggleMention(id: string) {
@@ -53,6 +71,7 @@ function send() {
   if (props.generating) return
   const text = draft.value.trim()
   if (!text) return
+  nearBottom.value = true
   emit('send', text, [...mentions.value], mode.value)
   draft.value = ''
   mentions.value = []
@@ -66,8 +85,29 @@ function onKeydown(e: KeyboardEvent) {
   }
 }
 
+function isMarkdownMsg(msg: Message): boolean {
+  return msg.kind !== 'system' && msg.kind !== 'artifact'
+}
+
 function renderContent(msg: Message): string {
-  return msg.content
+  return isMarkdownMsg(msg) ? renderMarkdown(msg.content) : msg.content
+}
+
+async function onBubbleClick(e: MouseEvent) {
+  const target = e.target as HTMLElement | null
+  const btn = target?.closest('.md-copy-btn') as HTMLButtonElement | null
+  if (!btn) return
+  const code = btn.closest('.md-code-wrap')?.querySelector('pre code')?.textContent ?? ''
+  if (!code) return
+  try {
+    await navigator.clipboard.writeText(code)
+    const prev = btn.textContent
+    btn.textContent = '已复制'
+    setTimeout(() => { btn.textContent = prev || '复制' }, 1500)
+  } catch {
+    btn.textContent = '复制失败'
+    setTimeout(() => { btn.textContent = '复制' }, 1500)
+  }
 }
 
 function renameTitle() {
@@ -152,7 +192,7 @@ function fileBadge(name: string): { glyph: string; color: string } {
       </button>
     </div>
 
-    <div class="chat-scroll" ref="scrollEl">
+    <div class="chat-scroll" ref="scrollEl" @scroll="onScroll">
       <div class="chat-inner">
       <div v-if="!props.messages.length" class="chat-empty">
         <div style="font-size:34px">💬</div>
@@ -182,7 +222,13 @@ function fileBadge(name: string): { glyph: string; color: string } {
             <span class="who">{{ msg.senderName }}</span>
             <span>{{ new Date(msg.timestamp).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }) }}</span>
           </div>
-          <div class="bubble">{{ renderContent(msg) }}</div>
+          <div
+            v-if="isMarkdownMsg(msg)"
+            class="bubble md"
+            v-html="renderContent(msg)"
+            @click="onBubbleClick"
+          ></div>
+          <div v-else class="bubble">{{ msg.content }}</div>
 
           <div v-if="msg.decision" class="decision-card" :class="{ resolved: msg.decision.resolved }">
             <div class="decision-head">

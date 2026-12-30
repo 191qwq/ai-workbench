@@ -15,6 +15,8 @@ const emit = defineEmits<{
   rerunTask: [workflowId: string, taskId: string]
   openArtifact: [rel: string]
   openArtifacts: []
+  openShared: []
+  openPrivate: [agentId: string]
 }>()
 
 const expanded = ref<Record<string, boolean>>({})
@@ -252,12 +254,24 @@ function traceTime(t: number): string {
       </div>
       <div class="section-content" v-if="sectionOpen.resources">
         <div class="res-box">
-          <div class="label">共享库 · 全员可读</div>
+          <div class="res-head">
+            <span class="label">共享库 · 全员可读</span>
+            <button class="ghost res-btn" title="打开共享库文件夹" @click="emit('openShared')">📁 打开</button>
+          </div>
           <div class="path">sessions/{{ props.sessionId }}/shared/</div>
         </div>
         <div class="res-box">
           <div class="label">私有库 · 各自隔离</div>
           <div class="path">sessions/{{ props.sessionId }}/private/&lt;AI&gt;/</div>
+          <div class="res-agents">
+            <button
+              v-for="a in props.agents"
+              :key="a.id"
+              class="file-chip"
+              :title="`打开 ${a.name} 的私有库`"
+              @click="emit('openPrivate', a.id)"
+            >{{ a.avatar }} {{ a.name }}</button>
+          </div>
         </div>
       </div>
     </div>

@@ -172,6 +172,16 @@ async function openArtifacts() {
   await api.session.openArtifacts(activeSessionId.value)
 }
 
+async function openShared() {
+  if (!activeSessionId.value) return
+  await api.session.openShared(activeSessionId.value)
+}
+
+async function openPrivate(agentId: string) {
+  if (!activeSessionId.value) return
+  await api.session.openPrivate(activeSessionId.value, agentId)
+}
+
 async function editTask(workflowId: string, taskId: string, patch: Partial<WorkflowTask>) {
   await api.task.edit(activeSessionId.value, workflowId, taskId, patch)
   const wf = workflows.value.find((w) => w.id === workflowId)
@@ -404,6 +414,8 @@ onUnmounted(() => {
         @rerun-task="rerunTask"
         @open-artifact="openArtifact"
         @open-artifacts="openArtifacts"
+        @open-shared="openShared"
+        @open-private="openPrivate"
       />
       <HistoryDrawer
         :messages="messages"

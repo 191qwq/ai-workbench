@@ -46,7 +46,6 @@ API keys are stored only on your machine in `C:\Users\<you>\AppData\Roaming\qi-w
 
 - **File → Settings…** (or `Ctrl+,`): opens Settings with three tabs — **Model API / AI Members / Appearance**.
 - **Appearance**: switch between dark / light theme; pick a background image from a local folder (copied into the config dir, applied instantly); choose fit mode — **Contain / Cover / Stretch**.
-- **Title bar dots**: red = close, yellow = minimize, green = maximize / restore.
 - **Session right-click**: "Open Session Folder" or "Delete Session" (with confirmation).
 - **Member right-click**: "Edit Member" (jumps straight to that member) or "Delete Member" (with confirmation; deleting the manager auto-reassigns it).
 - **Input box**: no resize handle; a scrollbar appears on the right when text overflows.

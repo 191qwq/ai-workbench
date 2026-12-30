@@ -1,15 +1,18 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import type { AppConfig, Message, SessionData, SessionMeta, Workflow, WorkflowTask, Provider } from '../shared/types'
 
+function onEvent<T>(channel: string, cb: (payload: T) => void): () => void {
+  const listener = (_e: Electron.IpcRendererEvent, payload: T) => cb(payload)
+  ipcRenderer.on(channel, listener)
+  return () => {
+    ipcRenderer.removeListener(channel, listener)
+  }
+}
+
 const api = {
   config: {
     get: (): Promise<AppConfig> => ipcRenderer.invoke('config:get'),
     save: (cfg: AppConfig): Promise<{ ok: boolean }> => ipcRenderer.invoke('config:save', cfg)
-  },
-  win: {
-    close: (): Promise<void> => ipcRenderer.invoke('win:close'),
-    minimize: (): Promise<void> => ipcRenderer.invoke('win:minimize'),
-    toggleMaximize: (): Promise<boolean> => ipcRenderer.invoke('win:toggleMaximize')
   },
   appearance: {
     pickBackground: (): Promise<{ name: string; dataUrl: string } | null> =>
@@ -39,7 +42,9 @@ const api = {
     send: (sessionId: string, content: string, mentions: string[], mode: 'manager' | 'direct'): Promise<void> =>
       ipcRenderer.invoke('chat:send', sessionId, content, mentions, mode),
     abort: (sessionId: string): Promise<{ ok: boolean }> =>
-      ipcRenderer.invoke('chat:abort', sessionId)
+      ipcRenderer.invoke('chat:abort', sessionId),
+    isGenerating: (sessionId: string): Promise<boolean> =>
+      ipcRenderer.invoke('chat:isGenerating', sessionId)
   },
   task: {
     edit: (
@@ -65,24 +70,24 @@ const api = {
       ipcRenderer.invoke('memory:save', agentId, which, content)
   },
   on: {
-    message: (cb: (msg: Message) => void) => ipcRenderer.on('message:new', (_e, msg) => cb(msg)),
+    message: (cb: (msg: Message) => void) => onEvent<Message>('message:new', cb),
     messageUpdate: (
       cb: (p: { sessionId: string; messageId: string; patch: Partial<Message> }) => void
-    ) => ipcRenderer.on('message:update', (_e, p) => cb(p)),
+    ) => onEvent<{ sessionId: string; messageId: string; patch: Partial<Message> }>('message:update', cb),
     taskUpdate: (cb: (p: { sessionId: string; workflowId: string; taskId: string; patch: Partial<WorkflowTask> }) => void) =>
-      ipcRenderer.on('task:update', (_e, p) => cb(p)),
-    workflowNew: (cb: (wf: Workflow) => void) => ipcRenderer.on('workflow:new', (_e, wf) => cb(wf)),
+      onEvent<{ sessionId: string; workflowId: string; taskId: string; patch: Partial<WorkflowTask> }>('task:update', cb),
+    workflowNew: (cb: (wf: Workflow) => void) => onEvent<Workflow>('workflow:new', cb),
     workflowUpdate: (cb: (p: { sessionId: string; workflowId: string; status: string }) => void) =>
-      ipcRenderer.on('workflow:update', (_e, p) => cb(p)),
+      onEvent<{ sessionId: string; workflowId: string; status: string }>('workflow:update', cb),
     agentStatus: (cb: (p: { agentId: string; status: string }) => void) =>
-      ipcRenderer.on('agent:status', (_e, p) => cb(p)),
+      onEvent<{ agentId: string; status: string }>('agent:status', cb),
     log: (cb: (p: { level: string; text: string }) => void) =>
-      ipcRenderer.on('log', (_e, p) => cb(p)),
+      onEvent<{ level: string; text: string }>('log', cb),
     genState: (cb: (p: { sessionId: string; active: boolean }) => void) =>
-      ipcRenderer.on('gen:state', (_e, p) => cb(p)),
+      onEvent<{ sessionId: string; active: boolean }>('gen:state', cb),
     sessionRenamed: (cb: (p: { sessionId: string; title: string }) => void) =>
-      ipcRenderer.on('session:renamed', (_e, p) => cb(p)),
-    openSettings: (cb: (tab?: string) => void) => ipcRenderer.on('menu:open-settings', (_e, tab?: string) => cb(tab))
+      onEvent<{ sessionId: string; title: string }>('session:renamed', cb),
+    openSettings: (cb: (tab?: string) => void) => onEvent<string | undefined>('menu:open-settings', cb)
   }
 }
 

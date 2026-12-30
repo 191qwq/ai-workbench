@@ -1,6 +1,6 @@
 {
   "name": "qi-workbench",
-  "version": "0.1.0",
+  "version": "1.0.3",
   "private": true,
   "description": "AI 群聊工作台 - 你当群主，AI 当群友",
   "main": "./out/main/index.js",

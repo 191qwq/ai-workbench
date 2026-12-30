@@ -1,11 +1,12 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync, readdirSync, rmSync } from 'fs'
 import { join, basename, sep, resolve, relative, isAbsolute } from 'path'
-import type { AppConfig, SessionData, SessionMeta, Message, Workflow } from '../shared/types'
-import { sessionsRoot, memoryDir } from './config'
+import type { AppConfig, SessionData, SessionMeta, Message, Workflow, SessionState } from '../shared/types'
+import { sessionsRoot, memoryRoot, memoryDir } from './config'
 
 const META = 'meta.json'
 const MESSAGES = 'messages.json'
 const WORKFLOWS = 'workflows.json'
+const STATE = 'state.json'
 
 /** 检查目标路径是否严格位于基准目录内，防止同前缀目录绕过与路径穿越 */
 export function isSubPath(baseDir: string, targetPath: string): boolean {
@@ -166,24 +167,57 @@ function readJson<T>(path: string): T {
   return JSON.parse(readFileSync(path, 'utf-8')) as T
 }
 
+/** 读取会话的临时调度状态（开场澄清与待拍板/待审批门禁） */
+export function loadSessionState(cfg: AppConfig, sessionId: string): SessionState {
+  const p = join(sessionDir(cfg, sessionId), STATE)
+  if (!existsSync(p)) return { pendingGates: {} }
+  try {
+    const raw = JSON.parse(readFileSync(p, 'utf-8')) as Partial<SessionState>
+    return {
+      pendingClarify: typeof raw.pendingClarify === 'string' ? raw.pendingClarify : undefined,
+      pendingGates: raw.pendingGates && typeof raw.pendingGates === 'object' ? raw.pendingGates : {}
+    }
+  } catch {
+    return { pendingGates: {} }
+  }
+}
+
+/** 持久化会话的临时调度状态，应用重启后门禁卡片仍可继续响应 */
+export function saveSessionState(cfg: AppConfig, sessionId: string, state: SessionState): void {
+  const dir = sessionDir(cfg, sessionId)
+  if (!existsSync(dir)) return
+  writeJson(join(dir, STATE), state)
+}
+
+/** 校验并返回单个 AI 的跨会话记忆目录，防止 agentId 路径穿越 */
+function resolveAgentMemoryDir(agentId: string): string {
+  const root = memoryRoot()
+  const dir = memoryDir(agentId)
+  if (!agentId || !isSubPath(root, dir) || basename(dir) !== agentId) {
+    throw new Error('非法记忆路径')
+  }
+  return dir
+}
+
 /** 读取某个 AI 的跨会话记忆文件（SOUL.md 人设 / MEMORY.md 长期记忆） */
 export function readAgentMemory(agentId: string, which: 'SOUL' | 'MEMORY'): string {
-  const p = join(memoryDir(agentId), `${which}.md`)
+  const p = join(resolveAgentMemoryDir(agentId), `${which}.md`)
   return existsSync(p) ? readFileSync(p, 'utf-8') : ''
 }
 
 /** 写入某个 AI 的跨会话记忆文件 */
 export function writeAgentMemory(agentId: string, which: 'SOUL' | 'MEMORY', content: string): void {
-  const dir = memoryDir(agentId)
+  const dir = resolveAgentMemoryDir(agentId)
   mkdirSync(dir, { recursive: true })
   writeFileSync(join(dir, `${which}.md`), content, 'utf-8')
 }
 
 /** 首次使用时用 config 里的人设初始化 SOUL.md，不覆盖已有内容 */
 export function ensureAgentSoul(agentId: string, role: string): void {
-  const p = join(memoryDir(agentId), 'SOUL.md')
+  const dir = resolveAgentMemoryDir(agentId)
+  const p = join(dir, 'SOUL.md')
   if (!existsSync(p)) {
-    mkdirSync(memoryDir(agentId), { recursive: true })
+    mkdirSync(dir, { recursive: true })
     writeFileSync(p, role, 'utf-8')
   }
 }
